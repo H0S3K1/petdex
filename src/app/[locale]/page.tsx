@@ -207,6 +207,7 @@ export default async function Home({
                     ["kimi-code", "Kimi Code"],
                     ["codebuddy", "CodeBuddy"],
                     ["omp", "OMP"],
+                    ["antigravity", "Antigravity"],
                   ] as const
                 ).map(([slug, name]) => (
                   <Image

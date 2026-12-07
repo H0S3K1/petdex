@@ -110,7 +110,7 @@ pub fn run(raw_phase: []const u8, arg_agent: ?[]const u8, origin_app: plat.Origi
 
     // A failed tool does not end the turn — the agent reacts to the error and
     // keeps working — so the bubble keeps its spinner, same as `post`.
-    const tool_name = jsonString(payload, "tool_name");
+    const tool_name = resolveToolName(payload);
     const notification_kind = firstJsonString(payload, &.{ "notification_type", "notification_kind" }) orelse "";
     const status = statusForEvent(phase, tool_name, notification_kind);
     const busy = status == .running;
@@ -125,7 +125,7 @@ pub fn run(raw_phase: []const u8, arg_agent: ?[]const u8, origin_app: plat.Origi
         const correlation_id = firstJsonString(payload, &.{ "request_id", "tool_use_id", "message_id", "event_id", "call_id", "turn_id", "turnId" });
         const is_request = status == .needs_input;
         const is_response = std.mem.eql(u8, phase, "approval-response") or
-            (std.mem.eql(u8, phase, "post") and tool_name != null and asciiEqlLower(tool_name.?, "clarify"));
+            (std.mem.eql(u8, phase, "post") and tool_name != null and (asciiEqlLower(tool_name.?, "clarify") or asciiEqlLower(tool_name.?, "ask_question")));
         bubble_body = bubbleBodyWithContext(&bubble_body_buf, text, title, busy, agent, .{
             .session_id = session_id,
             .conversation_key = session_context.conversationKey(),
@@ -189,6 +189,14 @@ fn resolveAgent(payload: []const u8, arg_agent: ?[]const u8) []const u8 {
         if (agent.len > 0) return agent;
     }
     return jsonString(payload, "agent_source") orelse "";
+}
+
+fn resolveToolName(payload: []const u8) ?[]const u8 {
+    return firstJsonString(payload, &.{
+        "tool_name",
+        "tool",
+        "name",
+    });
 }
 
 /// Review prompts Hermes' `agent/background_review.py` feeds its post-turn
@@ -329,7 +337,7 @@ fn statusForEvent(phase: []const u8, tool_name: ?[]const u8, notification_kind: 
     // `waiting` remains a sprite/state compatibility phase only. It is not a
     // correlated request and therefore cannot make the session orange.
     if (std.mem.eql(u8, phase, "waiting")) return .idle;
-    if (std.mem.eql(u8, phase, "pre") and tool_name != null and asciiEqlLower(tool_name.?, "clarify")) return .needs_input;
+    if (std.mem.eql(u8, phase, "pre") and tool_name != null and (asciiEqlLower(tool_name.?, "clarify") or asciiEqlLower(tool_name.?, "ask_question"))) return .needs_input;
     // A failed tool is an intermediate event: the harness reports the error
     // back to the agent and the same turn continues. Keep the conversation
     // active while `stateForEvent` independently drives the brief failed
@@ -529,8 +537,8 @@ pub const failed_duration_ms: u32 = 1220;
 fn stateForEventWithNotification(phase: []const u8, tool_name: ?[]const u8, notification_kind: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, phase, "pre")) {
         if (tool_name) |name| {
-            if (asciiEqlLower(name, "clarify")) return "waiting";
-            if (asciiEqlLower(name, "read") or asciiEqlLower(name, "grep") or asciiEqlLower(name, "glob")) return "review";
+            if (asciiEqlLower(name, "clarify") or asciiEqlLower(name, "ask_question")) return "waiting";
+            if (asciiEqlLower(name, "read") or asciiEqlLower(name, "grep") or asciiEqlLower(name, "glob") or asciiEqlLower(name, "view_file")) return "review";
         }
         return "running";
     }
@@ -609,9 +617,9 @@ pub fn formatBubble(phase: []const u8, payload: []const u8, out: []u8) ?[]const 
     const done = std.mem.eql(u8, phase, "post");
     if (!running and !done) return null;
 
-    const tool = jsonString(payload, "tool_name") orelse "tool";
+    const tool = resolveToolName(payload) orelse "tool";
 
-    if (asciiEqlLower(tool, "clarify")) {
+    if (asciiEqlLower(tool, "clarify") or asciiEqlLower(tool, "ask_question")) {
         if (done) return "Continuing…";
         if (firstJsonString(payload, &.{ "question", "prompt", "message" })) |question| {
             return clipEscaped(question, preview_max, out);
@@ -619,22 +627,22 @@ pub fn formatBubble(phase: []const u8, payload: []const u8, out: []u8) ?[]const 
         return "Waiting for you…";
     }
 
-    if (asciiEqlLower(tool, "read")) {
+    if (asciiEqlLower(tool, "read") or asciiEqlLower(tool, "view_file")) {
         if (pathField(payload)) |p| return fmt2(out, if (done) "Read " else "Reading ", clipBase(p, 40));
         return if (done) "Read file" else "Reading file";
     }
-    if (asciiEqlLower(tool, "edit") or asciiEqlLower(tool, "multiedit") or asciiEqlLower(tool, "write")) {
+    if (asciiEqlLower(tool, "edit") or asciiEqlLower(tool, "multiedit") or asciiEqlLower(tool, "write") or asciiEqlLower(tool, "write_to_file") or asciiEqlLower(tool, "replace_file_content")) {
         if (pathField(payload)) |p| return fmt2(out, if (done) "Edited " else "Editing ", clipBase(p, 40));
         return if (done) "Edited file" else "Editing file";
     }
-    if (asciiEqlLower(tool, "bash") or asciiEqlLower(tool, "shell")) {
+    if (asciiEqlLower(tool, "bash") or asciiEqlLower(tool, "shell") or asciiEqlLower(tool, "run_command")) {
         if (jsonString(payload, "description")) |d| {
             var clip_buf: [200]u8 = undefined;
             if (clipEscaped(d, 40, &clip_buf)) |c| {
                 if (c.len > 0) return fmt2(out, "", c);
             }
         }
-        if (jsonString(payload, "command")) |cmd| {
+        if (firstJsonString(payload, &.{ "command", "CommandLine" })) |cmd| {
             const head = firstWord(cmd, 24);
             if (head.len > 0) return fmt2(out, if (done) "Ran " else "Running ", head);
         }
@@ -654,22 +662,27 @@ pub fn formatBubble(phase: []const u8, payload: []const u8, out: []u8) ?[]const 
         if (jsonString(payload, "pattern")) |p| return fmt2(out, if (done) "Listed " else "Listing ", clipRaw(p, 28));
         return if (done) "Listed files" else "Listing files";
     }
-    if (asciiEqlLower(tool, "webfetch") or asciiEqlLower(tool, "websearch")) {
-        if (jsonString(payload, "url")) |u| {
+    if (asciiEqlLower(tool, "webfetch") or asciiEqlLower(tool, "websearch") or asciiEqlLower(tool, "search_web")) {
+        if (firstJsonString(payload, &.{ "url", "Url" })) |u| {
             if (hostOf(u)) |h| return fmt2(out, if (done) "Fetched " else "Fetching ", clipRaw(h, 28));
         }
         return if (done) "Fetched web" else "Searching web";
     }
-    if (asciiEqlLower(tool, "task") or asciiEqlLower(tool, "agent")) {
+    if (asciiEqlLower(tool, "task") or asciiEqlLower(tool, "agent") or asciiEqlLower(tool, "invoke_subagent")) {
         if (done) return "Subagent done";
-        if (jsonString(payload, "description") orelse jsonString(payload, "subject")) |d| return fmt2(out, "Spawning ", clipRaw(d, 28));
+        if (firstJsonString(payload, &.{ "description", "subject", "Role" })) |d| return fmt2(out, "Spawning ", clipRaw(d, 28));
         return "Spawning subagent";
     }
     return fmt2(out, if (done) "Called " else "Calling ", clipRaw(tool, 28));
 }
 
 fn pathField(payload: []const u8) ?[]const u8 {
-    return jsonString(payload, "file_path") orelse jsonString(payload, "path");
+    return firstJsonString(payload, &.{
+        "file_path",
+        "path",
+        "AbsolutePath",
+        "TargetFile",
+    });
 }
 
 fn fmt2(out: []u8, prefix: []const u8, rest: []const u8) ?[]const u8 {
@@ -819,6 +832,7 @@ fn payloadSessionId(phase: []const u8, payload: []const u8, hash_buf: *[64]u8) ?
         "sessionID",
         "thread_id",
         "conversation_id",
+        "conversationId",
     }))) |session| return session;
     if (firstJsonString(payload, &.{"session_key"})) |key|
         return normalizedConversationKey(key, hash_buf);
@@ -2052,4 +2066,19 @@ test "real sessions and subagents are not taken for a background review" {
     try t.expect(!isBackgroundReview("{\"session_id\":\"s1\",\"user_message\":\"ship the fix\"}"));
     try t.expect(!isBackgroundReview("{\"parent_session_id\":\"parent-1\"}"));
     try t.expect(!isBackgroundReview("{}"));
+}
+
+test "Antigravity tool calls and session format are natively recognized" {
+    var out: [256]u8 = undefined;
+    const view_payload = "{\"event\":\"PreToolUse\",\"toolCall\":{\"name\":\"view_file\",\"args\":{\"AbsolutePath\":\"/Users/hoseki/app/main.zig\"}},\"conversationId\":\"conv-123\"}";
+    try t.expectEqualStrings("Reading main.zig", formatBubble("pre", view_payload, &out).?);
+    try t.expectEqualStrings("review", stateForEvent("pre", resolveToolName(view_payload)).?);
+
+    const cmd_payload = "{\"event\":\"PreToolUse\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}},\"conversationId\":\"conv-123\"}";
+    try t.expectEqualStrings("Running git", formatBubble("pre", cmd_payload, &out).?);
+    try t.expectEqualStrings("running", stateForEvent("pre", resolveToolName(cmd_payload)).?);
+
+    const ask_payload = "{\"event\":\"PreToolUse\",\"toolCall\":{\"name\":\"ask_question\",\"args\":{}},\"conversationId\":\"conv-123\"}";
+    try t.expectEqualStrings("Waiting for you…", formatBubble("pre", ask_payload, &out).?);
+    try t.expectEqualStrings("waiting", stateForEvent("pre", resolveToolName(ask_payload)).?);
 }

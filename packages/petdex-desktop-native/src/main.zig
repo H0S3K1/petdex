@@ -238,6 +238,11 @@ pub const Model = struct {
     // performWindowDrag is deliberately not used: it swallows the
     // gesture where neither velocity nor tests can see it.
     dragging: bool = false,
+    // Smart power / idle throttling: when no gesture, physics, bubble or
+    // agent activity is underway, frame clock WindowServer polling throttles
+    // to ~15 FPS to eliminate idle CPU drain.
+    last_active_ms: i64 = 0,
+    last_idle_poll_ms: i64 = 0,
     grab_dx: f64 = 0,
     grab_dy: f64 = 0,
     // Where and when the current grab began, for tap detection on
@@ -328,6 +333,7 @@ pub const Model = struct {
         .{ .kind = .omp },
         .{ .kind = .hermes },
         .{ .kind = .dsh },
+        .{ .kind = .antigravity },
     },
     dsh_busy: bool = false,
     dsh_error: bool = false,
@@ -412,6 +418,7 @@ fn petdexTokens(model: *const Model) canvas.DesignTokens {
     // points: straight to the bottom of settings. A notch is a step, not a
     // fling. macOS scrolls through native drivers and keeps its physics.
     if (builtin.target.os.tag != .macos) tokens.scroll.wheel_velocity_scale = 0;
+    tokens.shadow = .{};
     return tokens;
 }
 
@@ -901,6 +908,10 @@ const physics_friction: f64 = 0.88;
 const physics_min_vel: f64 = 65;
 const physics_max_duration_ms: u32 = 900;
 const sample_window_ms: i64 = 100;
+/// When idle, poll WindowServer at ~15 FPS to eliminate continuous CPU drain.
+const idle_poll_interval_ms: i64 = 66;
+/// Grace period after activity before dropping back to idle polling.
+const idle_settle_grace_ms: i64 = 400;
 
 pub const Effects = native_sdk.Effects(Msg);
 
@@ -1589,6 +1600,8 @@ const agent_art = [agent_hooks.agent_count + 2]AgentArt{
     .{ .light = @embedFile("assets/agents/hermes.png"), .dark = @embedFile("assets/agents/hermes.png") },
     // DSH has no bundled brand asset in this clean-room slice.
     .{ .light = @embedFile("assets/agents/fallback.png"), .dark = @embedFile("assets/agents/fallback.png") },
+    // Antigravity (Google Antigravity IDE)
+    .{ .light = @embedFile("assets/agents/antigravity.png"), .dark = @embedFile("assets/agents/antigravity.png") },
     .{ .light = @embedFile("assets/agents/herdr.png"), .dark = @embedFile("assets/agents/herdr.png") },
     .{ .light = @embedFile("assets/agents/fallback.png"), .dark = @embedFile("assets/agents/fallback.png") },
 };
@@ -2077,7 +2090,9 @@ fn applyState(model: *Model, state: State, duration_ms: u32, fx: *Effects) void 
     }
     model.state = state;
     model.frame_index = 0;
-    model.shown_at_ms = fx.wallMs();
+    const now = fx.wallMs();
+    model.shown_at_ms = now;
+    model.last_active_ms = now;
     model.shown_dwell_ms = dwellFor(state, duration_ms);
     registerStateFrames(state, fx);
     armFrameTimer(model, fx);
@@ -2514,6 +2529,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                 .omp => agent_hooks.installOmp(boot_allocator, home),
                 .hermes => agent_hooks.installHermes(boot_allocator, home),
                 .dsh => unreachable,
+                .antigravity => agent_hooks.installAntigravity(boot_allocator, home),
             };
             if (ok and kind == .codex) model.codex_trust_note = true;
             model.agents = agent_hooks.scan(boot_allocator, home);
@@ -3058,6 +3074,19 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                 }
                 return;
             }
+            const active = model.dragging or
+                model.state != .idle or
+                bubbleActive(model) or
+                model.settings_open or
+                model.flock.open or
+                (now - model.last_active_ms < idle_settle_grace_ms);
+
+            if (!active) {
+                if (now - model.last_idle_poll_ms < idle_poll_interval_ms) {
+                    return;
+                }
+                model.last_idle_poll_ms = now;
+            }
             const read = fx.moveWindow("main", 0, 0, false) orelse return;
             model.pet_x = read.x;
             model.pet_y = read.y;
@@ -3168,6 +3197,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                 read.y;
             const inside = read.cursor_x >= pet_x and read.cursor_x <= pet_x + pet_w and
                 read.cursor_y >= pet_y and read.cursor_y <= pet_y + pet_h;
+            if (inside or read.primary_down) model.last_active_ms = now;
             if (read.primary_down and !model.primary_was_down and inside) {
                 model.dragging = true;
                 model.grab_dx = read.cursor_x - read.x;
@@ -3207,6 +3237,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             _ = hook_server.mailbox.suppressStaleRunning(now, stale_running_grace_ms);
             var drained: [hook_server.max_bubbles]hook_server.Bubble = undefined;
             if (hook_server.mailbox.takeBubbles(&drained)) |raw_count| {
+                if (raw_count > 0) model.last_active_ms = now;
                 if (model.settings_open) {
                     for (drained[0..raw_count]) |bubble| {
                         if (std.mem.eql(u8, bubble.agent[0..bubble.agent_len], "dsh")) {
@@ -3354,9 +3385,9 @@ pub const bubble_columns_max: u16 = 120;
 const bubble_answer_lines_default: u8 = 2;
 pub const bubble_answer_lines_min: u8 = 1;
 pub const bubble_answer_lines_max: u8 = 8;
-const bubble_avatar_width: f32 = 20;
-const bubble_busy_width: f32 = 16;
-const bubble_content_gap: f32 = 8;
+const bubble_avatar_width: f32 = 0;
+const bubble_busy_width: f32 = 0;
+const bubble_content_gap: f32 = 0;
 const bubble_card_padding: f32 = 12;
 const bubble_card_radius: f32 = 18;
 const bubble_head_gap: f32 = 12;
@@ -4535,7 +4566,6 @@ pub fn rootView(ui: *AppUi, model: *const Model) AppUi.Node {
 /// single avatar registry slot can speak for.
 fn bubbleCard(ui: *AppUi, model: *const Model, slot: usize) AppUi.Node {
     const bubble = &model.bubbles[slot];
-    const newest = slot + 1 == model.bubbles_len;
     const chars_per_line: usize = model.bubble_columns;
     const answer_lines: usize = model.bubble_answer_lines;
     const title_raw = bubble.title[0..bubble.title_len];
@@ -4565,55 +4595,7 @@ fn bubbleCard(ui: *AppUi, model: *const Model, slot: usize) AppUi.Node {
         row_count += 1;
     }
 
-    // The newest card keeps the dedicated registry slot: it is a
-    // full-resolution decode of the agent's own PNG (fallback art
-    // included), which is strictly better than a strip cell, so the card
-    // Hunter looks at most never degrades. Older cards read their logo
-    // out of the shared strip via image_src, the same addressing
-    // settings_view uses for its rows.
-    const agent_name = bubble.agent[0..bubble.agent_len];
-    const avatar = if (newest) blk: {
-        var img = ui.image(.{
-            .width = bubble_avatar_width,
-            .height = bubble_avatar_width,
-            .image = if (avatar_ready) avatar_image_id else 0,
-            .semantics = .{ .label = "Agent avatar" },
-        });
-        img.widget.image_fit = .contain;
-        break :blk img;
-    } else if (agents_icons_ready) blk: {
-        var img = ui.image(.{
-            .width = bubble_avatar_width,
-            .height = bubble_avatar_width,
-            .image = agent_icon_atlas_id,
-            .semantics = .{ .label = "Agent avatar" },
-        });
-        img.widget.image_src = agentIconRect(agentIconIndex(agent_name));
-        img.widget.image_fit = .contain;
-        break :blk img;
-    } else ui.el(.stack, .{ .width = bubble_avatar_width, .height = bubble_avatar_width }, .{});
-    // Keep a stable trailing slot: active work animates the original
-    // spinner, while a waiting permission/input request shows a static
-    // marker without waking the frame loop or shifting the bubble text.
-    var waiting_marker = ui.text(.{ .size = .heading }, "!");
-    waiting_marker.widget.style.foreground = canvas.Color.rgb8(250, 170, 48);
-    // Busy is per-conversation, but the pet's `waiting` state is global:
-    // it belongs to the newest card only, or every settled card in the
-    // stack would grow a marker for one session's prompt.
-    const spinner_slot = if (bubble.busy)
-        ui.el(.spinner, .{ .width = bubble_busy_width, .height = bubble_busy_width, .semantics = .{ .label = "Working" } }, .{})
-    else if (newest and model.state == .waiting)
-        ui.el(.stack, .{
-            .width = bubble_busy_width,
-            .height = bubble_busy_width,
-            .main = .center,
-            .cross = .center,
-            .semantics = .{ .label = "Approval or input required" },
-        }, .{waiting_marker})
-    else
-        ui.el(.stack, .{ .width = bubble_busy_width, .height = bubble_busy_width }, .{});
-
-    // Explicit width instead of letting the row size itself: the window
+    // Explicit width instead of letting the card size itself: the window
     // is sized off bubbleCardWidth, so the card has to agree with that
     // number or a stack of mixed lengths drifts against its own window.
     // The outer column centers whatever is narrower than the widest.
@@ -4627,11 +4609,7 @@ fn bubbleCard(ui: *AppUi, model: *const Model, slot: usize) AppUi.Node {
     // wide enough to read.
     const clamped = card_width + 0.5 < bubbleCardWidth(model, slot);
     const content = [_]AppUi.Node{
-        ui.row(.{ .gap = bubble_content_gap, .cross = .center }, .{
-            avatar,
-            ui.column(.{ .grow = 1, .height = bubbleContentHeight(model, row_count), .gap = bubble_line_gap, .main = .start, .cross = .start }, @as([]const AppUi.Node, rows[0..row_count])),
-            spinner_slot,
-        }),
+        ui.column(.{ .grow = 1, .height = bubbleContentHeight(model, row_count), .gap = bubble_line_gap, .main = .start, .cross = .start }, @as([]const AppUi.Node, rows[0..row_count])),
     };
     var card = ui.el(.panel, .{
         .padding = bubble_card_padding,
@@ -5489,7 +5467,7 @@ test "bubble title and status stay in one compact text block" {
     defer arena.deinit();
     var ui = AppUi.init(arena.allocator());
     const card = bubbleCard(&ui, &model, 0);
-    const text_column = card.nodes[0].nodes[1].widget;
+    const text_column = card.nodes[0].widget;
     try std.testing.expectEqual(bubbleContentHeight(&model, 2), text_column.layout.min_size.height);
     try std.testing.expectEqual(text_column.layout.min_size.height, text_column.layout.max_size.height);
 }

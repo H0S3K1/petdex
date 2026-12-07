@@ -34,6 +34,9 @@ pub const AgentKind = enum(u8) {
     // DSH Web is macOS-only in the first integration slice. Appended so the
     // existing icon atlas indices remain stable.
     dsh,
+    // Antigravity (Google Antigravity IDE) appends last for the same reason:
+    // preserves icon atlas indices for earlier agents.
+    antigravity,
 
     pub fn displayName(self: AgentKind) []const u8 {
         return switch (self) {
@@ -47,6 +50,7 @@ pub const AgentKind = enum(u8) {
             .omp => "OMP",
             .hermes => "Hermes",
             .dsh => "DeepSeek Harness",
+            .antigravity => "Antigravity",
         };
     }
 
@@ -62,6 +66,7 @@ pub const AgentKind = enum(u8) {
             .omp => "omp",
             .hermes => "hermes",
             .dsh => "dsh",
+            .antigravity => "antigravity",
         };
     }
 };
@@ -82,7 +87,7 @@ pub const AgentInfo = struct {
     status: HookStatus = .absent,
 };
 
-pub const agent_count = 10;
+pub const agent_count = 11;
 
 /// Claude Code keeps everything under ~/.claude unless CLAUDE_CONFIG_DIR
 /// points elsewhere — that env var is how people run several fully
@@ -536,6 +541,40 @@ fn classifyConfig(allocator: std.mem.Allocator, content: []const u8) HookStatus 
     return if (current) .current else .none;
 }
 
+fn classifyAntigravityHooks(allocator: std.mem.Allocator, content: []const u8) HookStatus {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), content, .{}) catch return .none;
+    if (root != .object) return .none;
+
+    const petdex_entry = root.object.get("petdex") orelse root.object.get("petdex-companion") orelse return .none;
+    if (petdex_entry != .object) return .none;
+
+    var current = false;
+    var events = petdex_entry.object.iterator();
+    while (events.next()) |event| {
+        if (event.value_ptr.* != .array) continue;
+        for (event.value_ptr.array.items) |entry| {
+            if (entry == .object and entry.object.get("hooks") != null) {
+                switch (entryGeneration(entry)) {
+                    .legacy => return .node,
+                    .current => current = true,
+                    .none => {},
+                }
+            } else {
+                switch (hookGeneration(entry)) {
+                    .legacy => return .node,
+                    .current => current = true,
+                    .none => {},
+                }
+            }
+        }
+    }
+    if (current) return .current;
+    if (std.mem.indexOf(u8, content, "petdex") != null) return .node;
+    return .none;
+}
+
 const dirExists = plat.dirExists;
 const fileExists = plat.fileExists;
 const writeFile = plat.writeFile;
@@ -566,6 +605,7 @@ pub fn scan(allocator: std.mem.Allocator, home: []const u8) [agent_count]AgentIn
         .{ .kind = .omp },
         .{ .kind = .hermes },
         .{ .kind = .dsh },
+        .{ .kind = .antigravity },
     };
     // Several roots behind one row: cannot ride the single-dir/single-config
     // shape below, so it is resolved up front. The arms `continue` rather than
@@ -584,6 +624,21 @@ pub fn scan(allocator: std.mem.Allocator, home: []const u8) [agent_count]AgentIn
             };
             continue;
         }
+        if (info.kind == .antigravity) {
+            var p1: [512]u8 = undefined;
+            var p2: [512]u8 = undefined;
+            const d1 = std.fmt.bufPrint(&p1, "{s}/.gemini/config", .{home}) catch continue;
+            const d2 = std.fmt.bufPrint(&p2, "{s}/.gemini/antigravity", .{home}) catch continue;
+            if (!dirExists(d1) and !dirExists(d2)) continue;
+            info.status = .none;
+            var cfg_buf: [512]u8 = undefined;
+            const cfg = std.fmt.bufPrint(&cfg_buf, "{s}/.gemini/config/hooks.json", .{home}) catch continue;
+            if (readFileAlloc(allocator, cfg, 512 * 1024)) |content| {
+                defer allocator.free(content);
+                info.status = classifyAntigravityHooks(allocator, content);
+            }
+            continue;
+        }
         if (info.kind == .hermes and builtin.os.tag == .windows) continue;
         const dir = switch (info.kind) {
             .claude_code => claudeConfigDir(&path, home) orelse continue,
@@ -596,6 +651,7 @@ pub fn scan(allocator: std.mem.Allocator, home: []const u8) [agent_count]AgentIn
             .omp => ompAgentDir(&path, home) orelse continue,
             .hermes => hermesHome(&path, home) orelse continue,
             .dsh => unreachable,
+            .antigravity => unreachable,
         };
         if (!dirExists(dir)) continue;
         info.status = .none;
@@ -610,6 +666,7 @@ pub fn scan(allocator: std.mem.Allocator, home: []const u8) [agent_count]AgentIn
             .omp => ompExtensionPath(&path, home) orelse continue,
             .hermes => hermesConfigPath(&path, home) orelse continue,
             .dsh => unreachable,
+            .antigravity => unreachable,
         };
         if (readFileAlloc(allocator, cfg, 512 * 1024)) |content| {
             defer allocator.free(content);
@@ -724,6 +781,105 @@ pub fn installGemini(allocator: std.mem.Allocator, home: []const u8) bool {
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/.gemini/settings.json", .{home}) catch return false;
     return installJsonHooks(allocator, path, &gemini_events, "gemini", 2000, true);
+}
+
+// ----------------------------------------------------------- antigravity
+
+const antigravity_events = [_]HookEvent{
+    .{ .event = "SessionStart", .phase = "session-start" },
+    .{ .event = "PreInvocation", .phase = "pre-llm" },
+    .{ .event = "PreToolUse", .phase = "pre" },
+    .{ .event = "PostToolUse", .phase = "post" },
+    .{ .event = "PostInvocation", .phase = "post-model" },
+    .{ .event = "Stop", .phase = "stop" },
+};
+
+pub fn installAntigravity(allocator: std.mem.Allocator, home: []const u8) bool {
+    var dir_buf: [512]u8 = undefined;
+    const config_dir = std.fmt.bufPrint(&dir_buf, "{s}/.gemini/config", .{home}) catch return false;
+    plat.makeDir(config_dir);
+
+    var path_buf: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/.gemini/config/hooks.json", .{home}) catch return false;
+
+    const existing = readFileAlloc(allocator, path, 1024 * 1024);
+    defer if (existing) |e| allocator.free(e);
+    if (existing == null and fileExists(path)) return false;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var root: std.json.Value = blk: {
+        if (existing) |bytes| {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return false;
+            if (parsed != .object) return false;
+            break :blk parsed;
+        }
+        break :blk emptyObject(a);
+    };
+
+    if (existing != null and !backupOnce(allocator, path)) return false;
+
+    // Clean up any legacy "petdex-companion" key if present
+    _ = root.object.swapRemove("petdex-companion");
+
+    // Build the "petdex" hook object
+    var petdex_entry = root.object.getOrPut(a, "petdex") catch return false;
+    petdex_entry.value_ptr.* = .{ .object = std.json.ObjectMap.init(a, &.{}, &.{}) catch return false };
+    const petdex_obj = &petdex_entry.value_ptr.object;
+
+    for (antigravity_events) |ev| {
+        var cmd_buf: [512]u8 = undefined;
+        const cmd = canonicalCommand(&cmd_buf, ev.phase, "antigravity") orelse return false;
+
+        var hook_obj = std.json.ObjectMap.init(a, &.{}, &.{}) catch return false;
+        hook_obj.put(a, "type", .{ .string = "command" }) catch return false;
+        hook_obj.put(a, "command", .{ .string = a.dupe(u8, cmd) catch return false }) catch return false;
+        hook_obj.put(a, "timeout", .{ .integer = 3 }) catch return false;
+
+        if (std.mem.eql(u8, ev.event, "PreToolUse") or std.mem.eql(u8, ev.event, "PostToolUse")) {
+            var group_obj = std.json.ObjectMap.init(a, &.{}, &.{}) catch return false;
+            group_obj.put(a, "matcher", .{ .string = "*" }) catch return false;
+            var inner = std.json.Array.init(a);
+            inner.append(.{ .object = hook_obj }) catch return false;
+            group_obj.put(a, "hooks", .{ .array = inner }) catch return false;
+
+            var arr = std.json.Array.init(a);
+            arr.append(.{ .object = group_obj }) catch return false;
+            petdex_obj.put(a, ev.event, .{ .array = arr }) catch return false;
+        } else {
+            var arr = std.json.Array.init(a);
+            arr.append(.{ .object = hook_obj }) catch return false;
+            petdex_obj.put(a, ev.event, .{ .array = arr }) catch return false;
+        }
+    }
+
+    const serialized = std.json.Stringify.valueAlloc(a, root, .{ .whitespace = .indent_2 }) catch return false;
+    return writeFile(path, serialized);
+}
+
+pub fn uninstallAntigravity(allocator: std.mem.Allocator, home: []const u8) bool {
+    var path_buf: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/.gemini/config/hooks.json", .{home}) catch return false;
+    const existing = readFileAlloc(allocator, path, 1024 * 1024) orelse return true;
+    defer allocator.free(existing);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var root = std.json.parseFromSliceLeaky(std.json.Value, a, existing, .{}) catch return false;
+    if (root != .object) return false;
+
+    var removed = false;
+    if (root.object.swapRemove("petdex")) removed = true;
+    if (root.object.swapRemove("petdex-companion")) removed = true;
+
+    if (!removed) return true;
+
+    const serialized = std.json.Stringify.valueAlloc(a, root, .{ .whitespace = .indent_2 }) catch return false;
+    return writeFile(path, serialized);
 }
 
 // ------------------------------------------------------------------ omp
@@ -2193,6 +2349,7 @@ pub fn migrateLegacyHooks(allocator: std.mem.Allocator, home: []const u8) Legacy
             .omp => installOmp(allocator, home),
             .hermes => continue,
             .dsh => continue,
+            .antigravity => installAntigravity(allocator, home),
         };
         if (migrated) result.migrated += 1 else result.failed += 1;
     }
@@ -2237,6 +2394,7 @@ pub fn uninstall(allocator: std.mem.Allocator, home: []const u8, kind: AgentKind
         .hermes => return uninstallHermes(allocator, home),
         // DSH removal is an async official CLI operation owned by main.zig.
         .dsh => return false,
+        .antigravity => return uninstallAntigravity(allocator, home),
     }
 }
 
@@ -3698,3 +3856,52 @@ test "Hermes uninstall preserves a user-modified plugin" {
     defer t.allocator.free(plugin_after);
     try t.expectEqualStrings("user-owned plugin\n", plugin_after);
 }
+
+test "installAntigravity merges into hooks.json and preserves foreign keys like atoll-gatekeeper" {
+    const home = ".zig-cache/petdex-antigravity-install-fixture";
+    plat.makeDir(home);
+    plat.makeDir(home ++ "/.gemini");
+    plat.makeDir(home ++ "/.gemini/config");
+    var hooks_path_buf: [512]u8 = undefined;
+    const hooks = std.fmt.bufPrint(&hooks_path_buf, "{s}/.gemini/config/hooks.json", .{home}) catch unreachable;
+    const initial =
+        \\{
+        \\  "atoll-gatekeeper": {
+        \\    "PreToolUse": [
+        \\      {
+        \\        "matcher": "*",
+        \\        "hooks": [
+        \\          {
+        \\            "type": "command",
+        \\            "command": "~/.atoll/atoll-hook.sh antigravity PreToolUse",
+        \\            "timeout": 5
+        \\          }
+        \\        ]
+        \\      }
+        \\    ]
+        \\  }
+        \\}
+    ;
+    try t.expect(writeFile(hooks, initial));
+    try t.expect(installAntigravity(t.allocator, home));
+
+    const after = readFileAlloc(t.allocator, hooks, 64 * 1024).?;
+    defer t.allocator.free(after);
+    try t.expect(std.mem.indexOf(u8, after, "atoll-gatekeeper") != null);
+    try t.expect(std.mem.indexOf(u8, after, "petdex") != null);
+    try t.expect(std.mem.indexOf(u8, after, "bubble") != null);
+    try t.expect(std.mem.indexOf(u8, after, "antigravity") != null);
+
+    const scanned = scan(t.allocator, home);
+    try t.expectEqual(HookStatus.current, scanned[@intFromEnum(AgentKind.antigravity)].status);
+
+    try t.expect(uninstall(t.allocator, home, .antigravity));
+    const uninstalled = readFileAlloc(t.allocator, hooks, 64 * 1024).?;
+    defer t.allocator.free(uninstalled);
+    try t.expect(std.mem.indexOf(u8, uninstalled, "atoll-gatekeeper") != null);
+    try t.expect(std.mem.indexOf(u8, uninstalled, "\"petdex\"") == null);
+
+    const scanned_after = scan(t.allocator, home);
+    try t.expectEqual(HookStatus.none, scanned_after[@intFromEnum(AgentKind.antigravity)].status);
+}
+
