@@ -31,8 +31,10 @@ final class PetdexFloatingPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = .statusBar
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        isFloatingPanel = true
+        worksWhenModal = true
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -45,7 +47,9 @@ final class PetdexFloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func setAlwaysOnTop(_ enabled: Bool) {
-        level = enabled ? .statusBar : .normal
+        level = enabled
+            ? NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+            : .normal
     }
 }
 
@@ -449,21 +453,25 @@ final class PetdexSpriteCanvasView: NSView {
         context.strokePath()
 
         let blink = phase == 7
-        let eyeWidth: CGFloat = 10.0
-        let eyeHeight: CGFloat = blink ? 2.5 : 14.0
-        let eyeY = bodyRect.midY + 4.0 - eyeHeight * 0.5
-        let leftEyeRect = CGRect(x: bodyRect.midX - 20.0, y: eyeY, width: eyeWidth, height: eyeHeight)
-        let rightEyeRect = CGRect(x: bodyRect.midX + 10.0, y: eyeY, width: eyeWidth, height: eyeHeight)
+        let eyeWidth = max(2.0, bodySize * 0.068)
+        let eyeHeight = blink ? max(1.0, bodySize * 0.017) : max(3.0, bodySize * 0.095)
+        let eyeOffset = bodySize * 0.135
+        let eyeY = bodyRect.midY + bodySize * 0.028 - eyeHeight * 0.5
+        let leftEyeRect = CGRect(x: bodyRect.midX - eyeOffset - eyeWidth * 0.5, y: eyeY, width: eyeWidth, height: eyeHeight)
+        let rightEyeRect = CGRect(x: bodyRect.midX + eyeOffset - eyeWidth * 0.5, y: eyeY, width: eyeWidth, height: eyeHeight)
 
+        let eyeCorner = max(1.0, eyeWidth * 0.3)
         context.setFillColor(CGColor(red: 0.96, green: 0.98, blue: 1.0, alpha: 0.96))
-        context.addPath(CGPath(roundedRect: leftEyeRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil))
-        context.addPath(CGPath(roundedRect: rightEyeRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil))
+        context.addPath(CGPath(roundedRect: leftEyeRect, cornerWidth: eyeCorner, cornerHeight: eyeCorner, transform: nil))
+        context.addPath(CGPath(roundedRect: rightEyeRect, cornerWidth: eyeCorner, cornerHeight: eyeCorner, transform: nil))
         context.fillPath()
 
         if !blink {
+            let pupilW = max(1.5, eyeWidth * 0.42)
+            let pupilH = max(2.0, eyeHeight * 0.44)
             context.setFillColor(CGColor(red: 0.08, green: 0.16, blue: 0.36, alpha: 1.0))
-            context.fill(CGRect(x: leftEyeRect.midX - 2.0, y: leftEyeRect.midY - 3.0, width: 4.0, height: 6.0))
-            context.fill(CGRect(x: rightEyeRect.midX - 2.0, y: rightEyeRect.midY - 3.0, width: 4.0, height: 6.0))
+            context.fill(CGRect(x: leftEyeRect.midX - pupilW * 0.5, y: leftEyeRect.midY - pupilH * 0.5, width: pupilW, height: pupilH))
+            context.fill(CGRect(x: rightEyeRect.midX - pupilW * 0.5, y: rightEyeRect.midY - pupilH * 0.5, width: pupilW, height: pupilH))
         }
 
         context.restoreGState()
@@ -486,6 +494,8 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var panelMoveObserver: NSObjectProtocol?
+    private var spaceChangeObserver: NSObjectProtocol?
+    private var appActivateObserver: NSObjectProtocol?
     private var reconcileTimer: Timer?
     private var rotatePetsTimer: Timer?
     private var oauthFlowTask: Task<Void, Never>?
@@ -507,6 +517,12 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
         accountSyncTask?.cancel()
         if let panelMoveObserver {
             NotificationCenter.default.removeObserver(panelMoveObserver)
+        }
+        if let spaceChangeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceChangeObserver)
+        }
+        if let appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appActivateObserver)
         }
     }
 
@@ -565,6 +581,22 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
             self.settingsStore.updatePanelOrigin(panel.frame.origin)
         }
 
+        spaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reassertFloatingOrderIfNeeded()
+        }
+
+        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reassertFloatingOrderIfNeeded()
+        }
+
         let bubblePanel = PetdexBubblePanel()
         bubblePanel.setAlwaysOnTop(settingsStore.alwaysOnTop)
         bubblePanel.attach(to: panel)
@@ -599,6 +631,9 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
         }
         if !tokenPersisted {
             NSLog("PetdexMacOS failed to persist runtime update token")
+        }
+        if settingsStore.detectedAgents.contains(where: \.isConnected) {
+            _ = petdex_ensure_hook_runner()
         }
         if boundPort > 0 {
             NSLog("PetdexMacOS hook server listening on 127.0.0.1:%u", boundPort)
@@ -798,6 +833,16 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
         bubblePanel?.reposition()
     }
 
+    private func reassertFloatingOrderIfNeeded() {
+        guard settingsStore.alwaysOnTop, let panel, panel.isVisible else { return }
+        panel.setAlwaysOnTop(true)
+        panel.orderFrontRegardless()
+        if let bubblePanel, bubblePanel.isVisible {
+            bubblePanel.setAlwaysOnTop(true)
+            bubblePanel.orderFrontRegardless()
+        }
+    }
+
     private func applyAlwaysOnTop(_ enabled: Bool) {
         panel?.setAlwaysOnTop(enabled)
         bubblePanel?.setAlwaysOnTop(enabled)
@@ -810,7 +855,8 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
             enabled: settingsStore.bubblesEnabled && !settingsStore.focusMode,
             anchorVisible: panel?.isVisible ?? false,
             textSize: settingsStore.bubbleTextSize,
-            maxLines: settingsStore.bubbleMaxLines
+            maxLines: settingsStore.bubbleMaxLines,
+            theme: settingsStore.bubbleTheme
         )
         focusModeMenuItem?.state = settingsStore.focusMode ? .on : .off
     }
@@ -926,6 +972,9 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
                 onHideDockChanged: { hide in
                     NSApp.setActivationPolicy(hide ? .accessory : .regular)
                 },
+                onHideMenuBarChanged: { [weak self] hide in
+                    self?.statusItem?.isVisible = !hide
+                },
                 onFocusModeChanged: { [weak self] _ in
                     self?.syncBubblePanel()
                 },
@@ -1039,11 +1088,15 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
             "dev.warp.Warp-Stable",
             "com.todesktop.230313mzl4w4u92",
             "com.microsoft.VSCode",
+            "com.google.antigravity",
             "com.openai.chat",
         ]
 
         let agent = bubble.agent.lowercased()
-        if agent == "cursor" {
+        if agent == "antigravity" {
+            preferredBundleIds.removeAll { $0 == "com.google.antigravity" }
+            preferredBundleIds.insert("com.google.antigravity", at: 0)
+        } else if agent == "cursor" {
             preferredBundleIds.removeAll { $0 == "com.todesktop.230313mzl4w4u92" }
             preferredBundleIds.insert("com.todesktop.230313mzl4w4u92", at: 0)
         } else if agent == "vscode" {
@@ -1060,16 +1113,21 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let preferredNames = [
+        var preferredNames = [
             "Ghostty",
             "iTerm2",
             "Terminal",
             "Warp",
             "Cursor",
             "Visual Studio Code",
+            "Antigravity",
             "ChatGPT",
             "Codex",
         ]
+        if agent == "antigravity" {
+            preferredNames.removeAll { $0 == "Antigravity" }
+            preferredNames.insert("Antigravity", at: 0)
+        }
 
         for name in preferredNames {
             if let app = runningApps.first(where: {
@@ -1192,6 +1250,7 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         item.menu = menu
+        item.isVisible = !settingsStore.hideMenuBarIcon
         self.statusItem = item
     }
 

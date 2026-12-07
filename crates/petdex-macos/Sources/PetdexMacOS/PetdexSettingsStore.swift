@@ -4,6 +4,22 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
+enum BubbleTheme: String, Codable, CaseIterable, Identifiable {
+    case light
+    case dark
+    case transparent
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .light: return "Light"
+        case .dark: return "Dark"
+        case .transparent: return "Transparent"
+        }
+    }
+}
+
 struct ActiveBubble: Equatable, Decodable {
     let sessionId: String
     let agent: String
@@ -105,6 +121,7 @@ enum AgentCatalog {
         Spec(slug: "omp", name: "Oh My Pi", agentCode: UInt8(PETDEX_AGENT_OMP.rawValue), relativePath: ".omp", supportsHookToggle: false),
         Spec(slug: "hermes", name: "Hermes", agentCode: UInt8(PETDEX_AGENT_HERMES.rawValue), relativePath: ".hermes", supportsHookToggle: true),
         Spec(slug: "dsh", name: "DeepSeek", agentCode: UInt8(PETDEX_AGENT_DSH.rawValue), relativePath: "Library/Application Support/DeepSeek", supportsHookToggle: false),
+        Spec(slug: "antigravity", name: "Antigravity", agentCode: UInt8(PETDEX_AGENT_ANTIGRAVITY.rawValue), relativePath: ".gemini/config/hooks.json", supportsHookToggle: true),
     ]
 
     static func scanInstalled() -> [DetectedAgent] {
@@ -134,7 +151,7 @@ enum AgentCatalog {
 extension InstalledPet: Identifiable {}
 
 final class PetdexSettingsStore: ObservableObject {
-    static let minScale: Double = 0.6
+    static let minScale: Double = 0.3
     static let maxScale: Double = 1.4
     static let minBubbleTextSize: Double = 10.0
     static let maxBubbleTextSize: Double = 16.0
@@ -155,10 +172,12 @@ final class PetdexSettingsStore: ObservableObject {
         var focusMode: Bool?
         var rotatePets: Bool?
         var hideDockIcon: Bool?
+        var hideMenuBarIcon: Bool?
         var autoCheckUpdates: Bool?
         var bubbleTextSize: Double?
         var bubbleMaxLines: Int?
         var bubbleLifetimeSec: Double?
+        var bubbleTheme: BubbleTheme?
         var apiToken: String?
         var panelX: Double?
         var panelY: Double?
@@ -216,6 +235,10 @@ final class PetdexSettingsStore: ObservableObject {
         didSet { persistIfReady() }
     }
 
+    @Published var hideMenuBarIcon: Bool {
+        didSet { persistIfReady() }
+    }
+
     @Published var autoCheckUpdates: Bool {
         didSet { persistIfReady() }
     }
@@ -251,6 +274,10 @@ final class PetdexSettingsStore: ObservableObject {
             }
             persistIfReady()
         }
+    }
+
+    @Published var bubbleTheme: BubbleTheme {
+        didSet { persistIfReady() }
     }
 
     @Published var launchAtLoginStatus: String? = nil
@@ -310,10 +337,12 @@ final class PetdexSettingsStore: ObservableObject {
         self.focusMode = false
         self.rotatePets = false
         self.hideDockIcon = true
+        self.hideMenuBarIcon = false
         self.autoCheckUpdates = true
         self.bubbleTextSize = 12.2
         self.bubbleMaxLines = 2
         self.bubbleLifetimeSec = 10.0
+        self.bubbleTheme = .light
         self.panelX = nil
         self.panelY = nil
         self.onboardingCompleted = false
@@ -410,10 +439,12 @@ final class PetdexSettingsStore: ObservableObject {
         focusMode = decoded.focusMode ?? false
         rotatePets = decoded.rotatePets ?? false
         hideDockIcon = decoded.hideDockIcon ?? true
+        hideMenuBarIcon = decoded.hideMenuBarIcon ?? false
         autoCheckUpdates = decoded.autoCheckUpdates ?? true
         bubbleTextSize = Self.clampBubbleTextSize(decoded.bubbleTextSize ?? 12.2)
         bubbleMaxLines = Self.clampBubbleMaxLines(decoded.bubbleMaxLines ?? 2)
         bubbleLifetimeSec = Self.clampBubbleLifetimeSec(decoded.bubbleLifetimeSec ?? 10.0)
+        bubbleTheme = decoded.bubbleTheme ?? .light
         panelX = decoded.panelX
         panelY = decoded.panelY
         onboardingCompleted = decoded.onboardingCompleted ?? false
@@ -437,10 +468,12 @@ final class PetdexSettingsStore: ObservableObject {
             focusMode: focusMode,
             rotatePets: rotatePets,
             hideDockIcon: hideDockIcon,
+            hideMenuBarIcon: hideMenuBarIcon,
             autoCheckUpdates: autoCheckUpdates,
             bubbleTextSize: Self.clampBubbleTextSize(bubbleTextSize),
             bubbleMaxLines: Self.clampBubbleMaxLines(bubbleMaxLines),
             bubbleLifetimeSec: Self.clampBubbleLifetimeSec(bubbleLifetimeSec),
+            bubbleTheme: bubbleTheme,
             apiToken: nil,
             panelX: panelX,
             panelY: panelY,

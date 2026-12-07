@@ -17,6 +17,7 @@ struct PetdexSettingsActions {
     let onRefreshAgents: () -> Void
     var onShufflePet: () -> Void = {}
     var onHideDockChanged: (Bool) -> Void = { _ in }
+    var onHideMenuBarChanged: (Bool) -> Void = { _ in }
     var onFocusModeChanged: (Bool) -> Void = { _ in }
     var onBubbleStyleChanged: () -> Void = {}
     var onCheckUpdates: () -> Void = {}
@@ -1129,6 +1130,13 @@ struct PetdexSettingsView: View {
                 actions.onHideDockChanged(newValue)
             }
         )
+        let hideMenuBarIconBinding = Binding<Bool>(
+            get: { store.hideMenuBarIcon },
+            set: { newValue in
+                store.hideMenuBarIcon = newValue
+                actions.onHideMenuBarChanged(newValue)
+            }
+        )
         let bubbleTextSizeBinding = Binding<Double>(
             get: { store.bubbleTextSize },
             set: { newValue in
@@ -1147,6 +1155,13 @@ struct PetdexSettingsView: View {
             get: { store.bubbleLifetimeSec },
             set: { newValue in
                 store.bubbleLifetimeSec = newValue
+                actions.onBubbleStyleChanged()
+            }
+        )
+        let bubbleThemeBinding = Binding<BubbleTheme>(
+            get: { store.bubbleTheme },
+            set: { newValue in
+                store.bubbleTheme = newValue
                 actions.onBubbleStyleChanged()
             }
         )
@@ -1179,6 +1194,7 @@ struct PetdexSettingsView: View {
 
                         Toggle("Always on top", isOn: alwaysOnTopBinding)
                         Toggle("Hide Dock icon", isOn: hideDockIconBinding)
+                        Toggle("Hide menu bar icon", isOn: hideMenuBarIconBinding)
                         Toggle("Waiting sound on needs_input", isOn: waitingSoundBinding)
                         Toggle("Focus mode (silence bubbles)", isOn: focusModeBinding)
 
@@ -1208,6 +1224,20 @@ struct PetdexSettingsView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("Speech bubbles", isOn: bubblesBinding)
                         Toggle("Stack all active sessions", isOn: showAllSessionsBinding)
+
+                        HStack {
+                            Text("Theme")
+                                .font(.system(size: 13, weight: .medium))
+                            Spacer()
+                            Picker("Theme", selection: bubbleThemeBinding) {
+                                ForEach(BubbleTheme.allCases) { theme in
+                                    Text(theme.displayName).tag(theme)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 240)
+                        }
 
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {

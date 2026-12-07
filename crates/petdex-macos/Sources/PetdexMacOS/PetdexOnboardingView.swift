@@ -66,6 +66,7 @@ struct PetdexOnboardingView: View {
         "gemini",
         "opencode",
         "hermes",
+        "antigravity",
     ]
 
     private let cobalt = Color(red: 59.0 / 255.0, green: 89.0 / 255.0, blue: 242.0 / 255.0)
@@ -525,53 +526,56 @@ struct PetdexOnboardingView: View {
                 .disabled(detectedUnconnectedAgents.isEmpty)
             }
 
-            VStack(spacing: 8) {
-                ForEach(onboardingAgents) { agent in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(agent.name)
-                                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                            Text(agent.configPath)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-
-                        Spacer()
-
-                        onboardingAgentStatusPill(for: agent)
-
-                        if agent.isConnected {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 16))
-                                .foregroundColor(Color(red: 0.13, green: 0.65, blue: 0.36))
-                                .frame(width: 68, alignment: .trailing)
-                        } else {
-                            Button {
-                                store.connectAgent(agent.agentCode)
-                            } label: {
-                                Text("Connect")
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                    .foregroundColor(.white)
-                                    .frame(width: 68, height: 24)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(cobalt)
-                                    )
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(onboardingAgents) { agent in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(agent.name)
+                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                Text(agent.configPath)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
                             }
-                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            onboardingAgentStatusPill(for: agent)
+
+                            if agent.isConnected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(Color(red: 0.13, green: 0.65, blue: 0.36))
+                                    .frame(width: 68, alignment: .trailing)
+                            } else {
+                                Button {
+                                    store.connectAgent(agent.agentCode)
+                                } label: {
+                                    Text("Connect")
+                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                        .foregroundColor(.white)
+                                        .frame(width: 68, height: 24)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(cobalt)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(pearlSurface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(hairlineBorder, lineWidth: 1)
+                        )
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(pearlSurface)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(hairlineBorder, lineWidth: 1)
-                    )
                 }
+                .padding(1)
             }
 
             Spacer(minLength: 0)
