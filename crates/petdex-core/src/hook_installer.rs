@@ -34,26 +34,42 @@ fn windows_hook_runner_path(home: &Path) -> PathBuf {
     home.join(".petdex").join("bin").join("petdex-hook.cmd")
 }
 
+fn unlink_if_symlink(path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_windows_hook_runner_script(home: &Path) -> io::Result<PathBuf> {
     let script_path = windows_hook_runner_path(home);
     if let Some(parent) = script_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    unlink_if_symlink(&script_path)?;
 
     let script = format!(
         "@echo off\r\n\
 setlocal\r\n\
 set \"PETDEX_TOKEN_FILE=%USERPROFILE%\\.petdex\\runtime\\update-token\"\r\n\
 if not exist \"%PETDEX_TOKEN_FILE%\" exit /b 0\r\n\
-set \"PETDEX_AGENT=%~1\"\r\n\
+if /I \"%~1\"==\"bubble\" (\r\n\
+  set \"PETDEX_STATUS=%~2\"\r\n\
+  set \"PETDEX_AGENT=%~3\"\r\n\
+  set \"PETDEX_SUMMARY=\"\r\n\
+  set \"PETDEX_SESSION_ID=\"\r\n\
+) else (\r\n\
+  set \"PETDEX_AGENT=%~1\"\r\n\
+  set \"PETDEX_STATUS=%~2\"\r\n\
+  set \"PETDEX_SUMMARY=%~3\"\r\n\
+  set \"PETDEX_SESSION_ID=%~4\"\r\n\
+)\r\n\
 if \"%PETDEX_AGENT%\"==\"\" set \"PETDEX_AGENT=claude-code\"\r\n\
-set \"PETDEX_STATUS=%~2\"\r\n\
 if \"%PETDEX_STATUS%\"==\"\" set \"PETDEX_STATUS=running\"\r\n\
-set \"PETDEX_SUMMARY=%~3\"\r\n\
-set \"PETDEX_SESSION_ID=%~4\"\r\n\
-if \"%PETDEX_SESSION_ID%\"==\"\" set \"PETDEX_SESSION_ID=%PETDEX_AGENT%-default\"\r\n\
-if \"%PETDEX_HOOK_PORT%\"==\"\" (set \"PETDEX_URL=http://127.0.0.1:{port}/bubble\") else (set \"PETDEX_URL=http://127.0.0.1:%PETDEX_HOOK_PORT%/bubble\")\r\n\
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$t=(Get-Content -Raw -LiteralPath $env:PETDEX_TOKEN_FILE -ErrorAction SilentlyContinue).Trim(); if(-not $t){{exit 0}}; $b=@{{session_id=$env:PETDEX_SESSION_ID;agent=$env:PETDEX_AGENT;status=$env:PETDEX_STATUS;summary=$env:PETDEX_SUMMARY}}|ConvertTo-Json -Compress; try{{Invoke-RestMethod -Method Post -Uri $env:PETDEX_URL -Headers @{{'{token_header}'=$t}} -ContentType 'application/json' -Body $b -TimeoutSec 2|Out-Null}}catch{{}}\" >nul 2>&1\r\n\
+if \"%PETDEX_HOOK_PORT%\"==\"\" (set \"PETDEX_URL=http://127.0.0.1:{port}/bubble\" & set \"PETDEX_HOOK_BASE=http://127.0.0.1:{port}/hook\") else (set \"PETDEX_URL=http://127.0.0.1:%PETDEX_HOOK_PORT%/bubble\" & set \"PETDEX_HOOK_BASE=http://127.0.0.1:%PETDEX_HOOK_PORT%/hook\")\r\n\
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$t=(Get-Content -Raw -LiteralPath $env:PETDEX_TOKEN_FILE -ErrorAction SilentlyContinue).Trim(); if(-not $t){{exit 0}}; $raw=''; if([Console]::IsInputRedirected){{try{{$raw=[Console]::In.ReadToEnd()}}catch{{}}}}; if($raw -and $raw.TrimStart().StartsWith('{{')){{$u=$env:PETDEX_HOOK_BASE+'?agent='+[Uri]::EscapeDataString($env:PETDEX_AGENT)+'&phase='+[Uri]::EscapeDataString($env:PETDEX_STATUS); if($env:PETDEX_SESSION_ID){{$u+='&session_id='+[Uri]::EscapeDataString($env:PETDEX_SESSION_ID)}}; if($raw.Length -gt 61440){{$raw=$raw.Substring(0,61440)}}; try{{Invoke-RestMethod -Method Post -Uri $u -Headers @{{'{token_header}'=$t}} -ContentType 'application/json' -Body $raw -TimeoutSec 2|Out-Null}}catch{{}}; exit 0}}; $sid=$env:PETDEX_SESSION_ID; if(-not $sid){{$sid=$env:PETDEX_AGENT+'-default'}}; $b=@{{session_id=$sid;agent=$env:PETDEX_AGENT;status=$env:PETDEX_STATUS;summary=$env:PETDEX_SUMMARY}}|ConvertTo-Json -Compress; try{{Invoke-RestMethod -Method Post -Uri $env:PETDEX_URL -Headers @{{'{token_header}'=$t}} -ContentType 'application/json' -Body $b -TimeoutSec 2|Out-Null}}catch{{}}\" >nul 2>&1\r\n\
 exit /b 0\r\n",
         port = DEFAULT_HOOK_PORT,
         token_header = UPDATE_TOKEN_HEADER,
@@ -79,10 +95,13 @@ pub fn ensure_hook_runner_script(home: &Path) -> io::Result<PathBuf> {
     if let Some(parent) = script_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    unlink_if_symlink(&script_path)?;
 
     let script = format!(
         r#"#!/bin/sh
+STDIN_BODY=""
 if [ ! -t 0 ]; then
+  STDIN_BODY="$(head -c 61440 2>/dev/null || true)"
   cat >/dev/null 2>&1 || true
 fi
 
@@ -96,18 +115,53 @@ if [ -z "$TOKEN" ]; then
   exit 0
 fi
 
-AGENT="${{1:-claude-code}}"
-STATUS="${{2:-running}}"
-SUMMARY="${{3:-}}"
-SESSION_ID="${{4:-${{AGENT}}-default}}"
+if [ "${{1:-}}" = "bubble" ]; then
+  PHASE="${{2:-running}}"
+  AGENT="${{3:-claude-code}}"
+  SUMMARY=""
+  SESSION_ID=""
+else
+  AGENT="${{1:-claude-code}}"
+  PHASE="${{2:-running}}"
+  SUMMARY="${{3:-}}"
+  SESSION_ID="${{4:-}}"
+fi
+
 PORT="${{PETDEX_HOOK_PORT:-{port}}}"
 
 json_escape() {{
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n\r' '  '
 }}
 
+url_token() {{
+  printf '%s' "$1" | tr -cd 'A-Za-z0-9._~-'
+}}
+
+case "$STDIN_BODY" in
+  *\{{*)
+    AGENT_Q="$(url_token "$AGENT")"
+    PHASE_Q="$(url_token "$PHASE")"
+    SESSION_Q="$(url_token "$SESSION_ID")"
+    HOOK_URL="http://127.0.0.1:${{PORT}}/hook?agent=${{AGENT_Q}}&phase=${{PHASE_Q}}"
+    if [ -n "$SESSION_Q" ]; then
+      HOOK_URL="${{HOOK_URL}}&session_id=${{SESSION_Q}}"
+    fi
+    printf '%s' "$STDIN_BODY" | curl -sS --connect-timeout 1 --max-time 2 \
+      -X POST "$HOOK_URL" \
+      -H "Content-Type: application/json" \
+      -H "{token_header}: ${{TOKEN}}" \
+      --data-binary @- \
+      >/dev/null 2>&1 || true
+    exit 0
+    ;;
+esac
+
+if [ -z "$SESSION_ID" ]; then
+  SESSION_ID="${{AGENT}}-default"
+fi
+
 AGENT_ESC="$(json_escape "$AGENT")"
-STATUS_ESC="$(json_escape "$STATUS")"
+STATUS_ESC="$(json_escape "$PHASE")"
 SUMMARY_ESC="$(json_escape "$SUMMARY")"
 SESSION_ESC="$(json_escape "$SESSION_ID")"
 
@@ -149,6 +203,7 @@ fn config_root_for(home: &Path, agent: CodingAgent) -> PathBuf {
         CodingAgent::Omp => home.join(".omp"),
         CodingAgent::Hermes => home.join(".hermes"),
         CodingAgent::Dsh => home.join("Library").join("Application Support").join("DSH"),
+        CodingAgent::Antigravity => home.join(".gemini").join("config"),
     }
 }
 
@@ -262,6 +317,35 @@ fn build_json_hook_entry(runner_cmd: &str, agent_slug: &str, status: &str) -> Js
     JsonValue::Object(matcher_obj)
 }
 
+fn read_json_object_for_edit(
+    path: &Path,
+    backup: bool,
+) -> io::Result<BTreeMap<String, JsonValue>> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    if backup {
+        create_backup_once(path)?;
+    }
+    let content = fs::read_to_string(path)?;
+    if content.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let parsed = parse_json(&content).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid JSON in {}: {err}", path.display()),
+        )
+    })?;
+    match parsed {
+        JsonValue::Object(map) => Ok(map),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected JSON object in {}", path.display()),
+        )),
+    }
+}
+
 fn connect_json_settings(
     home: &Path,
     settings_path: &Path,
@@ -275,31 +359,7 @@ fn connect_json_settings(
         fs::create_dir_all(parent)?;
     }
 
-    let mut root_map = if settings_path.exists() {
-        create_backup_once(settings_path)?;
-        let content = fs::read_to_string(settings_path)?;
-        if content.trim().is_empty() {
-            BTreeMap::new()
-        } else {
-            let parsed = parse_json(&content).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid JSON in {}: {err}", settings_path.display()),
-                )
-            })?;
-            match parsed {
-                JsonValue::Object(map) => map,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("expected JSON object in {}", settings_path.display()),
-                    ))
-                }
-            }
-        }
-    } else {
-        BTreeMap::new()
-    };
+    let mut root_map = read_json_object_for_edit(settings_path, true)?;
 
     let mut hooks_map = match root_map.remove("hooks") {
         Some(JsonValue::Object(map)) => map,
@@ -554,6 +614,92 @@ fn disconnect_hermes(home: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+fn has_antigravity_petdex_hook(content: &str) -> bool {
+    let Ok(parsed) = parse_json(content) else {
+        return false;
+    };
+    let Some(root) = parsed.as_object() else {
+        return false;
+    };
+    let Some(entry) = root.get("petdex").or_else(|| root.get("petdex-companion")) else {
+        return false;
+    };
+    let Some(entry_obj) = entry.as_object() else {
+        return false;
+    };
+    if entry_obj.get("enabled").and_then(JsonValue::as_bool) == Some(false) {
+        return false;
+    }
+    json_contains_marker(entry, PETDEX_HOOK_MARKER)
+}
+
+fn build_antigravity_handler(runner_cmd: &str, phase: &str) -> JsonValue {
+    let mut hook_obj = BTreeMap::new();
+    hook_obj.insert("type".to_string(), JsonValue::String("command".to_string()));
+    hook_obj.insert(
+        "command".to_string(),
+        JsonValue::String(format!("\"{runner_cmd}\" antigravity {phase}")),
+    );
+    hook_obj.insert("timeout".to_string(), JsonValue::Number(3.0));
+    JsonValue::Object(hook_obj)
+}
+
+fn connect_antigravity(home: &Path) -> io::Result<bool> {
+    let runner = ensure_platform_hook_runner_script(home)?;
+    let runner_str = runner.to_string_lossy().to_string();
+    let hooks_path = home.join(".gemini").join("config").join("hooks.json");
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut root_map = read_json_object_for_edit(&hooks_path, true)?;
+    root_map.remove("petdex-companion");
+
+    let events: [(&str, &str, bool); 4] = [
+        ("PreInvocation", "pre-llm", false),
+        ("PreToolUse", "pre", true),
+        ("PostToolUse", "post", true),
+        ("Stop", "stop", false),
+    ];
+
+    let mut petdex_map = BTreeMap::new();
+    for (event_name, phase, grouped) in events {
+        let handler = build_antigravity_handler(&runner_str, phase);
+        let item = if grouped {
+            let mut group = BTreeMap::new();
+            group.insert("matcher".to_string(), JsonValue::String("*".to_string()));
+            group.insert("hooks".to_string(), JsonValue::Array(vec![handler]));
+            JsonValue::Object(group)
+        } else {
+            handler
+        };
+        petdex_map.insert(event_name.to_string(), JsonValue::Array(vec![item]));
+    }
+
+    root_map.insert("petdex".to_string(), JsonValue::Object(petdex_map));
+    let rendered = render_json_pretty(&JsonValue::Object(root_map), 0);
+    fs::write(hooks_path, rendered)?;
+    Ok(true)
+}
+
+fn disconnect_antigravity(home: &Path) -> io::Result<bool> {
+    let hooks_path = home.join(".gemini").join("config").join("hooks.json");
+    if !hooks_path.exists() {
+        return Ok(false);
+    }
+
+    let mut root_map = read_json_object_for_edit(&hooks_path, false)?;
+    let removed_petdex = root_map.remove("petdex").is_some();
+    let removed_legacy = root_map.remove("petdex-companion").is_some();
+    if !removed_petdex && !removed_legacy {
+        return Ok(false);
+    }
+
+    let rendered = render_json_pretty(&JsonValue::Object(root_map), 0);
+    fs::write(hooks_path, rendered)?;
+    Ok(true)
+}
+
 pub fn detect_agent_status_in(home: &Path, agent: CodingAgent) -> AgentInstallStatus {
     match agent {
         CodingAgent::ClaudeCode => {
@@ -619,6 +765,21 @@ pub fn detect_agent_status_in(home: &Path, agent: CodingAgent) -> AgentInstallSt
                 AgentInstallStatus::NotFound
             }
         }
+        CodingAgent::Antigravity => {
+            let hooks = home.join(".gemini").join("config").join("hooks.json");
+            if let Ok(content) = fs::read_to_string(&hooks) {
+                if has_antigravity_petdex_hook(&content) {
+                    return AgentInstallStatus::Connected;
+                }
+            }
+            if config_root_for(home, agent).exists()
+                || home.join(".gemini").join("antigravity").exists()
+            {
+                AgentInstallStatus::Detected
+            } else {
+                AgentInstallStatus::NotFound
+            }
+        }
         CodingAgent::Qoder
         | CodingAgent::KimiCode
         | CodingAgent::CodeBuddy
@@ -658,6 +819,7 @@ pub fn connect_agent_in(home: &Path, agent: CodingAgent) -> io::Result<bool> {
         CodingAgent::Codex => connect_codex(home),
         CodingAgent::OpenCode => connect_opencode(home),
         CodingAgent::Hermes => connect_hermes(home),
+        CodingAgent::Antigravity => connect_antigravity(home),
         CodingAgent::Qoder
         | CodingAgent::KimiCode
         | CodingAgent::CodeBuddy
@@ -677,12 +839,18 @@ pub fn disconnect_agent_in(home: &Path, agent: CodingAgent) -> io::Result<bool> 
         CodingAgent::Codex => disconnect_codex(home),
         CodingAgent::OpenCode => disconnect_opencode(home),
         CodingAgent::Hermes => disconnect_hermes(home),
+        CodingAgent::Antigravity => disconnect_antigravity(home),
         CodingAgent::Qoder
         | CodingAgent::KimiCode
         | CodingAgent::CodeBuddy
         | CodingAgent::Omp
         | CodingAgent::Dsh => Ok(false),
     }
+}
+
+pub fn ensure_hook_runner() -> io::Result<PathBuf> {
+    let home = resolve_home_dir()?;
+    ensure_platform_hook_runner_script(&home)
 }
 
 pub fn detect_agent_status(agent: CodingAgent) -> AgentInstallStatus {
@@ -1054,6 +1222,95 @@ mod tests {
             );
             assert!(!connect_agent_in(home.path(), agent).expect("unsupported connect"));
             assert!(!disconnect_agent_in(home.path(), agent).expect("unsupported disconnect"));
+        }
+    }
+
+    #[test]
+    fn antigravity_lifecycle_merges_hooks_json_and_preserves_foreign_keys() {
+        let home = TempHome::new("antigravity");
+        let agent = CodingAgent::Antigravity;
+
+        assert_eq!(
+            detect_agent_status_in(home.path(), agent),
+            AgentInstallStatus::NotFound
+        );
+
+        let config_dir = home.path().join(".gemini").join("config");
+        fs::create_dir_all(&config_dir).expect("create .gemini/config");
+        assert_eq!(
+            detect_agent_status_in(home.path(), agent),
+            AgentInstallStatus::Detected
+        );
+
+        let hooks_path = config_dir.join("hooks.json");
+        let original = r#"{
+  "atoll-gatekeeper": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.atoll/atoll-hook.sh antigravity PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+        fs::write(&hooks_path, original).expect("write foreign hooks.json");
+
+        assert!(connect_agent_in(home.path(), agent).expect("connect antigravity"));
+        assert_eq!(
+            detect_agent_status_in(home.path(), agent),
+            AgentInstallStatus::Connected
+        );
+        assert!(config_dir.join("hooks.json.petdex.bak").exists());
+
+        let connected_str = fs::read_to_string(&hooks_path).expect("read connected hooks.json");
+        assert!(connected_str.contains("atoll-gatekeeper"));
+        let connected = parse_json(&connected_str).expect("valid connected hooks.json");
+        let petdex = connected.get("petdex").expect("petdex entry");
+        assert!(petdex.get("PreInvocation").is_some());
+        assert!(petdex.get("PreToolUse").is_some());
+        assert!(petdex.get("PostToolUse").is_some());
+        assert!(petdex.get("Stop").is_some());
+
+        assert!(disconnect_agent_in(home.path(), agent).expect("disconnect antigravity"));
+        assert_eq!(
+            detect_agent_status_in(home.path(), agent),
+            AgentInstallStatus::Detected
+        );
+
+        let after = fs::read_to_string(&hooks_path).expect("read disconnected hooks.json");
+        assert!(after.contains("atoll-gatekeeper"));
+        let parsed_after = parse_json(&after).expect("valid disconnected json");
+        assert!(parsed_after.get("petdex").is_none());
+    }
+
+    #[test]
+    fn ensure_hook_runner_script_replaces_symlink_without_writing_target() {
+        let home = TempHome::new("runner-symlink");
+        let bin_dir = home.path().join(".petdex").join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let target = home.path().join("zig-binary");
+        fs::write(&target, "DO_NOT_OVERWRITE").expect("write target");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, bin_dir.join("petdex-hook"))
+                .expect("create legacy symlink");
+            let runner = ensure_hook_runner_script(home.path()).expect("replace symlink");
+            assert!(!fs::symlink_metadata(&runner)
+                .expect("metadata")
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::read_to_string(&target).expect("read target"),
+                "DO_NOT_OVERWRITE"
+            );
         }
     }
 }

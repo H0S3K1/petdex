@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,7 +7,7 @@ use crate::agents::CodingAgent;
 use crate::animation::{FrameOutput, PetAnimationEngine, PetState};
 use crate::attention::{AgentEvent, AttentionCoordinator, SessionStatus};
 use crate::hook_installer::{
-    connect_agent, detect_agent_status, disconnect_agent, AgentInstallStatus,
+    connect_agent, detect_agent_status, disconnect_agent, ensure_hook_runner, AgentInstallStatus,
 };
 use crate::hook_server::{HookServer, HookServerConfig};
 use crate::json::escape_json_str;
@@ -18,6 +19,7 @@ pub struct PetdexEngine {
     attention: Arc<Mutex<AttentionCoordinator>>,
     hook_server: Option<HookServer>,
     last_hook_state: Option<PetState>,
+    reconciled_seen: HashMap<String, (SessionStatus, String)>,
 }
 
 fn current_time_ms() -> u64 {
@@ -61,6 +63,7 @@ pub extern "C" fn petdex_engine_new() -> *mut PetdexEngine {
         attention: Arc::new(Mutex::new(AttentionCoordinator::new())),
         hook_server: None,
         last_hook_state: None,
+        reconciled_seen: HashMap::new(),
     }))
 }
 
@@ -369,10 +372,24 @@ pub unsafe extern "C" fn petdex_engine_reconcile_local(
         return 0;
     }
 
-    let count = events.len();
+    let mut fresh_events = Vec::new();
+    for event in events {
+        let sig = (event.status, event.summary.clone());
+        if engine.reconciled_seen.get(&event.session_id) == Some(&sig) {
+            continue;
+        }
+        engine.reconciled_seen.insert(event.session_id.clone(), sig);
+        fresh_events.push(event);
+    }
+
+    if fresh_events.is_empty() {
+        return 0;
+    }
+
+    let count = fresh_events.len();
     let next_state = {
         let mut guard = engine.attention.lock().unwrap_or_else(|e| e.into_inner());
-        for event in events {
+        for event in fresh_events {
             guard.ingest(event, now_ms);
         }
         guard.active_state(now_ms)
@@ -391,6 +408,11 @@ pub unsafe extern "C" fn petdex_write_runtime_token(token_ptr: *const c_char) ->
         return false;
     };
     crate::runtime_token::write_runtime_token(token).is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn petdex_ensure_hook_runner() -> bool {
+    ensure_hook_runner().is_ok()
 }
 
 #[no_mangle]

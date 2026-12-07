@@ -11,7 +11,7 @@ use petdex_core::{CodingAgent, OAuthCallback};
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const SETTINGS_WINDOW_WIDTH: i32 = 480;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub const SETTINGS_WINDOW_HEIGHT: i32 = 710;
+pub const SETTINGS_WINDOW_HEIGHT: i32 = 737;
 
 pub const MIN_SCALE_PERCENT: u32 = 60;
 pub const MAX_SCALE_PERCENT: u32 = 140;
@@ -50,12 +50,13 @@ pub const CLERK_SCOPES: &str = "profile email openid offline_access";
 pub const PETDEX_WEBSITE_URL: &str = "https://petdex.dev";
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub const SETTINGS_AGENTS: [CodingAgent; 5] = [
+pub const SETTINGS_AGENTS: [CodingAgent; 6] = [
     CodingAgent::ClaudeCode,
     CodingAgent::Codex,
     CodingAgent::Gemini,
     CodingAgent::OpenCode,
     CodingAgent::Hermes,
+    CodingAgent::Antigravity,
 ];
 
 static PKCE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -1675,7 +1676,7 @@ mod platform {
             14,
             360,
             436,
-            160,
+            187,
             0,
         );
         for (idx, agent) in SETTINGS_AGENTS.iter().enumerate() {
@@ -1730,7 +1731,7 @@ mod platform {
             "Appearance && Test",
             BS_GROUPBOX,
             14,
-            528,
+            555,
             436,
             134,
             0,
@@ -1743,7 +1744,7 @@ mod platform {
             "Always on Top",
             BS_AUTOCHECKBOX | WS_TABSTOP,
             26,
-            548,
+            575,
             190,
             22,
             ID_TOPMOST_CHECKBOX,
@@ -1756,7 +1757,7 @@ mod platform {
             "Show Bubbles",
             BS_AUTOCHECKBOX | WS_TABSTOP,
             230,
-            548,
+            575,
             190,
             22,
             ID_BUBBLES_CHECKBOX,
@@ -1769,7 +1770,7 @@ mod platform {
             "Focus Mode",
             BS_AUTOCHECKBOX | WS_TABSTOP,
             26,
-            572,
+            599,
             190,
             22,
             ID_FOCUS_MODE_CHECKBOX,
@@ -1782,7 +1783,7 @@ mod platform {
             "Launch at Login",
             BS_AUTOCHECKBOX | WS_TABSTOP,
             230,
-            572,
+            599,
             190,
             22,
             ID_LAUNCH_AT_LOGIN_CHECKBOX,
@@ -1795,7 +1796,7 @@ mod platform {
             "Size -",
             BS_OWNERDRAW | WS_TABSTOP,
             26,
-            598,
+            625,
             58,
             26,
             ID_SCALE_DOWN_BTN,
@@ -1808,7 +1809,7 @@ mod platform {
             "Size: 100%",
             0,
             90,
-            602,
+            629,
             86,
             20,
             ID_SCALE_LABEL,
@@ -1821,7 +1822,7 @@ mod platform {
             "Size +",
             BS_OWNERDRAW | WS_TABSTOP,
             180,
-            598,
+            625,
             58,
             26,
             ID_SCALE_UP_BTN,
@@ -1834,7 +1835,7 @@ mod platform {
             "Shuffle Pet",
             BS_OWNERDRAW | WS_TABSTOP,
             250,
-            598,
+            625,
             188,
             26,
             ID_SHUFFLE_PET_BTN,
@@ -1847,7 +1848,7 @@ mod platform {
             "Send Test Bubble",
             BS_OWNERDRAW | WS_TABSTOP,
             26,
-            628,
+            655,
             200,
             26,
             ID_SEND_TEST_BUBBLE_BTN,
@@ -1860,7 +1861,7 @@ mod platform {
             "Cycle State",
             BS_OWNERDRAW | WS_TABSTOP,
             238,
-            628,
+            655,
             200,
             26,
             ID_CYCLE_STATE_BTN,

@@ -41,7 +41,8 @@ enum PetdexAgent {
     PETDEX_AGENT_CODEBUDDY = 6,
     PETDEX_AGENT_OMP = 7,
     PETDEX_AGENT_HERMES = 8,
-    PETDEX_AGENT_DSH = 9
+    PETDEX_AGENT_DSH = 9,
+    PETDEX_AGENT_ANTIGRAVITY = 10
 };
 
 enum PetdexSessionStatus {
@@ -104,6 +105,7 @@ size_t petdex_engine_reconcile_local(
     uint64_t now_ms
 );
 bool petdex_write_runtime_token(const char *token_ptr);
+bool petdex_ensure_hook_runner(void);
 uint8_t petdex_agent_status(uint8_t agent);
 bool petdex_agent_connect(uint8_t agent);
 bool petdex_agent_disconnect(uint8_t agent);

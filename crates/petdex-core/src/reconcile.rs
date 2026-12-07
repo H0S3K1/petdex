@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::agents::CodingAgent;
 use crate::attention::{AgentEvent, SessionStatus};
@@ -11,6 +11,7 @@ const HERMES_NEEDS_INPUT_PREFIX: &str = "petdex:needs-input:";
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_ENTRIES_PER_ROOT: usize = 512;
 const MAX_SESSION_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RECONCILE_AGE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconciledSession {
@@ -100,6 +101,7 @@ fn find_most_recent_session_file(root: &Path, expected_ext: &str) -> Option<Path
         return None;
     }
 
+    let cutoff = SystemTime::now().checked_sub(MAX_RECONCILE_AGE);
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited: usize = 0;
     let mut best: Option<(SystemTime, PathBuf)> = None;
@@ -150,6 +152,11 @@ fn find_most_recent_session_file(root: &Path, expected_ext: &str) -> Option<Path
             let Ok(modified) = metadata.modified() else {
                 continue;
             };
+            if let Some(min_time) = cutoff {
+                if modified < min_time {
+                    continue;
+                }
+            }
 
             let replace = match &best {
                 None => true,
@@ -622,6 +629,30 @@ mod tests {
         .expect("write deep session");
 
         let events = reconcile_local_sessions(temp.path());
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn reconcile_local_sessions_ignores_stale_session_files() {
+        let dir = TempDir::new("stale");
+        let claude_proj = dir.path().join(".claude").join("projects").join("old-proj");
+        fs::create_dir_all(&claude_proj).expect("create claude dir");
+        let stale_file = claude_proj.join("stale.jsonl");
+        fs::write(
+            &stale_file,
+            r#"{"sessionId":"claude-stale","type":"user","message":{"role":"user","content":"Old prompt"}}"#,
+        )
+        .expect("write stale session");
+
+        // Touch mtime to 2 hours ago using FileTimes on stable std (1.75+).
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_file)
+            .expect("open stale file");
+        file.set_modified(two_hours_ago).expect("set old mtime");
+
+        let events = reconcile_local_sessions(dir.path());
         assert!(events.is_empty());
     }
 }

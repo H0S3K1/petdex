@@ -203,6 +203,13 @@ fn handle_connection(
                 handle_post_bubble(&req.body, coordinator)
             }
         }
+        ("POST", "/hook") => {
+            if !is_authorized(&req, expected_token) {
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
+            } else {
+                handle_post_hook(query, &req.body, coordinator)
+            }
+        }
         _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_string()),
     };
 
@@ -468,12 +475,15 @@ fn parse_event_payload(json: &JsonValue) -> Option<AgentEvent> {
     let session_id = json
         .get_str("session_id")
         .or_else(|| json.get_str("sessionId"))
+        .or_else(|| json.get_str("conversationId"))
+        .or_else(|| json.get_str("conversation_id"))
         .unwrap_or("default")
         .to_string();
 
     let agent_slug = json
         .get_str("agent")
         .or_else(|| json.get_str("provider"))
+        .or_else(|| json.get_str("agent_source"))
         .unwrap_or("claude-code");
     let agent = CodingAgent::from_slug(agent_slug)?;
 
@@ -484,6 +494,7 @@ fn parse_event_payload(json: &JsonValue) -> Option<AgentEvent> {
 
     let summary = json
         .get_str("summary")
+        .or_else(|| json.get_str("text"))
         .or_else(|| json.get_str("message"))
         .or_else(|| json.get_str("title"))
         .unwrap_or("")
@@ -495,6 +506,481 @@ fn parse_event_payload(json: &JsonValue) -> Option<AgentEvent> {
         status,
         summary,
     })
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if percent_decode(raw_key) == name {
+            let decoded = percent_decode(raw_val);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+fn first_non_empty_str<'a>(sources: &[&'a JsonValue], keys: &[&str]) -> Option<&'a str> {
+    for src in sources {
+        for key in keys {
+            if let Some(val) = src.get_str(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clip_text(input: &str, max_chars: usize) -> String {
+    let mut normalized = String::with_capacity(input.len().min(max_chars * 4));
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                normalized.push(' ');
+            }
+            prev_space = true;
+        } else {
+            normalized.push(mapped);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    let mut count = 0;
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if count >= max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn basename_of(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+fn first_word_of(cmd: &str) -> &str {
+    let token = cmd.split_whitespace().next().unwrap_or("");
+    basename_of(token)
+}
+
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn normalize_hook_phase<'a>(raw_phase: Option<&'a str>, json: Option<&'a JsonValue>) -> &'a str {
+    if let Some(phase) = raw_phase {
+        if !phase.is_empty() {
+            return phase;
+        }
+    }
+    let event_name = json.and_then(|v| {
+        v.get_str("hookEventName")
+            .or_else(|| v.get_str("event"))
+            .or_else(|| v.get_str("hook_event_name"))
+    });
+    match event_name {
+        Some("SessionStart") => "session-start",
+        Some("PreInvocation") | Some("UserPromptSubmit") | Some("BeforeAgent") => "pre-llm",
+        Some("PreToolUse") => "pre",
+        Some("PostToolUse") => "post",
+        Some("PostInvocation") => "post-model",
+        Some("Stop") | Some("AfterAgent") => "stop",
+        Some("Notification") => "notification",
+        _ => "running",
+    }
+}
+
+fn format_tool_bubble(done: bool, tool: &str, json: Option<&JsonValue>) -> (SessionStatus, String) {
+    let tool_lower = tool.to_ascii_lowercase();
+    let empty_obj = JsonValue::Object(Default::default());
+    let root = json.unwrap_or(&empty_obj);
+    let args = root
+        .get("toolCall")
+        .and_then(|tc| tc.get("args"))
+        .or_else(|| root.get("tool_input"))
+        .unwrap_or(&empty_obj);
+    let sources = [args, root];
+
+    if matches!(tool_lower.as_str(), "clarify" | "ask_question") {
+        if done {
+            return (SessionStatus::Running, "Continuing…".to_string());
+        }
+        let question = first_non_empty_str(&sources, &["question", "prompt", "message"]);
+        let text = question
+            .map(|q| clip_text(q, 80))
+            .unwrap_or_else(|| "Waiting for you…".to_string());
+        return (SessionStatus::NeedsInput, text);
+    }
+
+    if done {
+        if let Some(err) = root.get_str("error") {
+            if !err.trim().is_empty() {
+                return (
+                    SessionStatus::Running,
+                    format!("{} failed", clip_text(tool, 28)),
+                );
+            }
+        }
+    }
+
+    if tool_lower == "notify_user" && !done && args.get_bool("BlockedOnUser") == Some(true) {
+        let msg = first_non_empty_str(&sources, &["Message", "message"])
+            .map(|m| clip_text(m, 80))
+            .unwrap_or_else(|| "Waiting for you…".to_string());
+        return (SessionStatus::NeedsInput, msg);
+    }
+
+    let path = first_non_empty_str(
+        &sources,
+        &[
+            "file_path",
+            "path",
+            "AbsolutePath",
+            "TargetFile",
+            "TargetDir",
+            "SearchPath",
+            "DirectoryPath",
+        ],
+    );
+
+    let summary = match tool_lower.as_str() {
+        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => {
+            if let Some(p) = path {
+                format!(
+                    "{}{}",
+                    if done { "Read " } else { "Reading " },
+                    clip_text(basename_of(p), 40)
+                )
+            } else {
+                (if done { "Read file" } else { "Reading file" }).to_string()
+            }
+        }
+        "edit"
+        | "multiedit"
+        | "write"
+        | "write_file"
+        | "edit_file"
+        | "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => {
+            if let Some(p) = path {
+                format!(
+                    "{}{}",
+                    if done { "Edited " } else { "Editing " },
+                    clip_text(basename_of(p), 40)
+                )
+            } else {
+                (if done { "Edited file" } else { "Editing file" }).to_string()
+            }
+        }
+        "bash" | "shell" | "run_command" => {
+            if let Some(desc) = first_non_empty_str(&sources, &["description"]) {
+                clip_text(desc, 48)
+            } else if let Some(cmd) = first_non_empty_str(&sources, &["command", "CommandLine"]) {
+                let head = first_word_of(cmd);
+                if head.is_empty() {
+                    (if done { "Ran command" } else { "Running command" }).to_string()
+                } else {
+                    format!(
+                        "{}{}",
+                        if done { "Ran " } else { "Running " },
+                        clip_text(head, 24)
+                    )
+                }
+            } else {
+                (if done { "Ran command" } else { "Running command" }).to_string()
+            }
+        }
+        "grep" | "grep_search" => {
+            if let Some(pattern) = first_non_empty_str(&sources, &["pattern", "Query"]) {
+                format!(
+                    "{}“{}”",
+                    if done { "Searched " } else { "Searching " },
+                    clip_text(pattern, 28)
+                )
+            } else {
+                (if done { "Searched files" } else { "Searching files" }).to_string()
+            }
+        }
+        "glob" | "find_by_name" | "list_dir" => {
+            if let Some(pattern) = first_non_empty_str(&sources, &["pattern", "Pattern"]) {
+                format!(
+                    "{}{}",
+                    if done { "Listed " } else { "Listing " },
+                    clip_text(pattern, 28)
+                )
+            } else if let Some(p) = path {
+                format!(
+                    "{}{}",
+                    if done { "Listed " } else { "Listing " },
+                    clip_text(basename_of(p), 28)
+                )
+            } else {
+                (if done { "Listed files" } else { "Listing files" }).to_string()
+            }
+        }
+        "webfetch" | "websearch" | "search_web" | "read_url_content" => {
+            if let Some(url) = first_non_empty_str(&sources, &["url", "Url"]) {
+                if let Some(host) = host_of(url) {
+                    format!(
+                        "{}{}",
+                        if done { "Fetched " } else { "Fetching " },
+                        clip_text(host, 28)
+                    )
+                } else {
+                    (if done { "Fetched web" } else { "Searching web" }).to_string()
+                }
+            } else {
+                (if done { "Fetched web" } else { "Searching web" }).to_string()
+            }
+        }
+        "task" | "agent" | "invoke_subagent" => {
+            if done {
+                "Subagent done".to_string()
+            } else if let Some(role) =
+                first_non_empty_str(&sources, &["Role", "description", "subject"])
+            {
+                format!("Spawning {}", clip_text(role, 28))
+            } else {
+                "Spawning subagent".to_string()
+            }
+        }
+        "task_boundary" => {
+            if let Some(task_name) = first_non_empty_str(&sources, &["TaskName", "TaskStatus"]) {
+                clip_text(task_name, 48)
+            } else {
+                "Updating task".to_string()
+            }
+        }
+        _ => format!(
+            "{}{}",
+            if done { "Called " } else { "Calling " },
+            clip_text(tool, 28)
+        ),
+    };
+
+    (SessionStatus::Running, summary)
+}
+
+fn interpret_hook_event(
+    phase: &str,
+    json: Option<&JsonValue>,
+    query_summary: Option<&str>,
+) -> (SessionStatus, String) {
+    let normalized = phase.trim().to_ascii_lowercase();
+    if let Some(direct) = SessionStatus::from_str_name(&normalized) {
+        let summary = query_summary
+            .map(|s| s.to_string())
+            .or_else(|| {
+                json.and_then(|v| {
+                    first_non_empty_str(&[v], &["summary", "text", "message", "title"])
+                        .map(|s| clip_text(s, 80))
+                })
+            })
+            .unwrap_or_default();
+        return (direct, summary);
+    }
+
+    match normalized.as_str() {
+        "session-start" => (SessionStatus::Idle, String::new()),
+        "pre-llm" | "user-prompt-submit" | "prompt" | "post-model" => {
+            (SessionStatus::Running, "Thinking…".to_string())
+        }
+        "pre" | "post" => {
+            let done = normalized == "post";
+            let tool = json
+                .and_then(|v| {
+                    v.get("toolCall")
+                        .and_then(|tc| tc.get_str("name"))
+                        .or_else(|| v.get_str("tool_name"))
+                        .or_else(|| v.get_str("tool"))
+                        .or_else(|| v.get_str("name"))
+                })
+                .unwrap_or("tool");
+            format_tool_bubble(done, tool, json)
+        }
+        "tool-failure" => {
+            let tool = json
+                .and_then(|v| {
+                    v.get("toolCall")
+                        .and_then(|tc| tc.get_str("name"))
+                        .or_else(|| v.get_str("tool_name"))
+                })
+                .unwrap_or("Tool");
+            (
+                SessionStatus::Running,
+                format!("{} failed", clip_text(tool, 28)),
+            )
+        }
+        "approval-request" => {
+            let msg = json
+                .and_then(|v| {
+                    first_non_empty_str(&[v], &["question", "prompt", "message", "reason"])
+                })
+                .map(|m| clip_text(m, 80))
+                .unwrap_or_else(|| "Waiting for you…".to_string());
+            (SessionStatus::NeedsInput, msg)
+        }
+        "approval-response" => (SessionStatus::Running, "Continuing…".to_string()),
+        "notification" => {
+            let kind = json
+                .and_then(|v| {
+                    v.get_str("notification_type")
+                        .or_else(|| v.get_str("notification_kind"))
+                })
+                .unwrap_or("");
+            if matches!(
+                kind,
+                "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input"
+            ) {
+                let msg = json
+                    .and_then(|v| {
+                        first_non_empty_str(&[v], &["question", "prompt", "message", "reason"])
+                    })
+                    .map(|m| clip_text(m, 80))
+                    .unwrap_or_else(|| "Waiting for you…".to_string());
+                (SessionStatus::NeedsInput, msg)
+            } else if matches!(kind, "idle_prompt" | "agent_completed") {
+                (SessionStatus::Completed, "Done.".to_string())
+            } else {
+                (SessionStatus::Idle, String::new())
+            }
+        }
+        "stop" | "session-end" => {
+            let term_reason = json
+                .and_then(|v| v.get_str("terminationReason"))
+                .unwrap_or("");
+            let err = json.and_then(|v| v.get_str("error")).unwrap_or("").trim();
+            if term_reason == "ERROR" || !err.is_empty() {
+                let summary = if err.is_empty() {
+                    "Task failed".to_string()
+                } else {
+                    clip_text(err, 80)
+                };
+                return (SessionStatus::Failed, summary);
+            }
+            let summary = json
+                .and_then(|v| {
+                    first_non_empty_str(
+                        &[v],
+                        &["last_assistant_message", "assistant_response", "summary"],
+                    )
+                })
+                .map(|m| clip_text(m, 80))
+                .unwrap_or_else(|| "Done.".to_string());
+            (SessionStatus::Completed, summary)
+        }
+        _ => (
+            SessionStatus::Running,
+            query_summary.unwrap_or("").to_string(),
+        ),
+    }
+}
+
+fn handle_post_hook(
+    query: &str,
+    body: &str,
+    coordinator: &Arc<Mutex<AttentionCoordinator>>,
+) -> (&'static str, String) {
+    let trimmed = body.trim();
+    let json = if trimmed.is_empty() {
+        None
+    } else {
+        parse_json(trimmed).ok()
+    };
+
+    let q_agent = query_param(query, "agent");
+    let agent_slug = q_agent
+        .as_deref()
+        .or_else(|| {
+            json.as_ref().and_then(|v| {
+                v.get_str("agent")
+                    .or_else(|| v.get_str("agent_source"))
+                    .or_else(|| v.get_str("provider"))
+            })
+        })
+        .unwrap_or("claude-code");
+    let Some(agent) = CodingAgent::from_slug(agent_slug) else {
+        return ("400 Bad Request", r#"{"error":"unknown_agent"}"#.to_string());
+    };
+
+    let q_phase = query_param(query, "phase");
+    let phase = normalize_hook_phase(q_phase.as_deref(), json.as_ref());
+
+    let q_session = query_param(query, "session_id");
+    let session_id = json
+        .as_ref()
+        .and_then(|v| {
+            first_non_empty_str(
+                &[v],
+                &[
+                    "conversationId",
+                    "conversation_id",
+                    "session_id",
+                    "sessionId",
+                    "thread_id",
+                ],
+            )
+        })
+        .map(str::to_string)
+        .or(q_session)
+        .unwrap_or_else(|| format!("{}-default", agent.spec().slug));
+
+    let q_summary = query_param(query, "summary");
+    let (status, summary) = interpret_hook_event(phase, json.as_ref(), q_summary.as_deref());
+
+    let now = now_ms();
+    let pet_state = {
+        let mut guard = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ingest(
+            AgentEvent {
+                session_id,
+                agent,
+                status,
+                summary,
+            },
+            now,
+        );
+        guard.active_state(now).slug()
+    };
+
+    (
+        "200 OK",
+        format!(
+            r#"{{"ok":true,"pet_state":{}}}"#,
+            escape_json_str(pet_state)
+        ),
+    )
 }
 
 fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
@@ -747,6 +1233,61 @@ mod tests {
         assert_eq!(cb.state, "test_state");
         assert_eq!(cb.error, "");
         assert!(server.take_oauth_callback().is_none());
+
+        server.stop();
+    }
+
+    #[test]
+    fn post_hook_interprets_antigravity_tool_and_stop_payloads() {
+        let coord = Arc::new(Mutex::new(AttentionCoordinator::new()));
+        let mut server =
+            HookServer::start(HookServerConfig::new(0, "ag-secret"), Arc::clone(&coord)).unwrap();
+
+        let view_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"view_file","args":{"AbsolutePath":"/Users/hoseki/app/main.rs"}},"conversationId":"conv-ag-1"}"#;
+        let view_req = format!(
+            "POST /hook?agent=antigravity&phase=pre HTTP/1.1\r\nHost: 127.0.0.1\r\nx-petdex-update-token: ag-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            view_payload.len(),
+            view_payload
+        );
+        let (st1, body1) = send_raw_http(server.port(), &view_req);
+        assert_eq!(st1, 200);
+        assert!(body1.contains(r#""pet_state":"running""#));
+
+        {
+            let guard = coord.lock().unwrap();
+            let bubbles = guard.active_bubbles(now_ms());
+            assert_eq!(bubbles.len(), 1);
+            assert_eq!(bubbles[0].session_id, "conv-ag-1");
+            assert_eq!(bubbles[0].agent, CodingAgent::Antigravity);
+            assert_eq!(bubbles[0].summary, "Reading main.rs");
+        }
+
+        let ask_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"ask_question","args":{"question":"Pick a pet?"}},"conversationId":"conv-ag-1"}"#;
+        let ask_req = format!(
+            "POST /hook?agent=antigravity&phase=pre HTTP/1.1\r\nHost: 127.0.0.1\r\nx-petdex-update-token: ag-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ask_payload.len(),
+            ask_payload
+        );
+        let (st2, body2) = send_raw_http(server.port(), &ask_req);
+        assert_eq!(st2, 200);
+        assert!(body2.contains(r#""pet_state":"waiting""#));
+
+        {
+            let guard = coord.lock().unwrap();
+            let bubbles = guard.active_bubbles(now_ms());
+            assert_eq!(bubbles[0].status, SessionStatus::NeedsInput);
+            assert_eq!(bubbles[0].summary, "Pick a pet?");
+        }
+
+        let stop_payload = r#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","conversationId":"conv-ag-1"}"#;
+        let stop_req = format!(
+            "POST /hook?agent=antigravity&phase=stop HTTP/1.1\r\nHost: 127.0.0.1\r\nx-petdex-update-token: ag-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            stop_payload.len(),
+            stop_payload
+        );
+        let (st3, body3) = send_raw_http(server.port(), &stop_req);
+        assert_eq!(st3, 200);
+        assert!(body3.contains(r#""pet_state":"review""#));
 
         server.stop();
     }
