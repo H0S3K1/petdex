@@ -853,6 +853,7 @@ final class PetdexAppDelegate: NSObject, NSApplicationDelegate {
             bubbles: settingsStore.activeBubbles,
             showAllSessions: settingsStore.showAllSessions,
             enabled: settingsStore.bubblesEnabled && !settingsStore.focusMode,
+            interactive: settingsStore.bubbleInteractionEnabled,
             anchorVisible: panel?.isVisible ?? false,
             textSize: settingsStore.bubbleTextSize,
             maxLines: settingsStore.bubbleMaxLines,

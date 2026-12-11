@@ -164,6 +164,7 @@ final class PetdexSettingsStore: ObservableObject {
         var activePetId: String?
         var scale: Double
         var bubblesEnabled: Bool
+        var bubbleInteractionEnabled: Bool?
         var showAllSessions: Bool?
         var alwaysOnTop: Bool
         var launchAtLogin: Bool?
@@ -200,6 +201,10 @@ final class PetdexSettingsStore: ObservableObject {
     }
 
     @Published var bubblesEnabled: Bool {
+        didSet { persistIfReady() }
+    }
+
+    @Published var bubbleInteractionEnabled: Bool {
         didSet { persistIfReady() }
     }
 
@@ -329,6 +334,7 @@ final class PetdexSettingsStore: ObservableObject {
         self.activePetId = nil
         self.scale = 1.0
         self.bubblesEnabled = true
+        self.bubbleInteractionEnabled = true
         self.showAllSessions = true
         self.alwaysOnTop = true
         self.launchAtLogin = false
@@ -431,6 +437,7 @@ final class PetdexSettingsStore: ObservableObject {
         activePetId = decoded.activePetId
         scale = Self.clampScale(decoded.scale)
         bubblesEnabled = decoded.bubblesEnabled
+        bubbleInteractionEnabled = decoded.bubbleInteractionEnabled ?? true
         showAllSessions = decoded.showAllSessions ?? true
         alwaysOnTop = decoded.alwaysOnTop
         launchAtLogin = decoded.launchAtLogin ?? false
@@ -460,6 +467,7 @@ final class PetdexSettingsStore: ObservableObject {
             activePetId: activePetId,
             scale: Self.clampScale(scale),
             bubblesEnabled: bubblesEnabled,
+            bubbleInteractionEnabled: bubbleInteractionEnabled,
             showAllSessions: showAllSessions,
             alwaysOnTop: alwaysOnTop,
             launchAtLogin: launchAtLogin,

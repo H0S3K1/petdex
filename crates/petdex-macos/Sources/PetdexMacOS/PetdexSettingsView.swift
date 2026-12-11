@@ -1085,6 +1085,13 @@ struct PetdexSettingsView: View {
                 actions.onBubblesEnabledChanged(newValue)
             }
         )
+        let bubbleInteractionBinding = Binding<Bool>(
+            get: { store.bubbleInteractionEnabled },
+            set: { newValue in
+                store.bubbleInteractionEnabled = newValue
+                actions.onBubbleStyleChanged()
+            }
+        )
         let showAllSessionsBinding = Binding<Bool>(
             get: { store.showAllSessions },
             set: { newValue in
@@ -1223,6 +1230,7 @@ struct PetdexSettingsView: View {
                 GroupBox("Bubbles") {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("Speech bubbles", isOn: bubblesBinding)
+                        Toggle("Allow click & hover on bubbles", isOn: bubbleInteractionBinding)
                         Toggle("Stack all active sessions", isOn: showAllSessionsBinding)
 
                         HStack {

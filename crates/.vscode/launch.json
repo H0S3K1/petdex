@@ -1,0 +1,24 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:crates}/petdex-macos",
+      "name": "Debug PetdexMacOS (petdex-macos)",
+      "target": "PetdexMacOS",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug PetdexMacOS (petdex-macos)"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:crates}/petdex-macos",
+      "name": "Release PetdexMacOS (petdex-macos)",
+      "target": "PetdexMacOS",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release PetdexMacOS (petdex-macos)"
+    }
+  ]
+}

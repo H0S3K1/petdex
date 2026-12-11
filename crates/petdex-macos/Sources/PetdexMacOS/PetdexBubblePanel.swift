@@ -139,10 +139,39 @@ private func bubbleCardHeight(textSize: Double, maxLines: Int) -> CGFloat {
     return baseline
 }
 
-private func bubblePanelHeight(textSize: Double, maxLines: Int, maxVisibleExpanded: Int = 4) -> CGFloat {
+private func bubblePanelHeight(
+    bubbleCount: Int,
+    showAllSessions: Bool,
+    isExpanded: Bool,
+    textSize: Double,
+    maxLines: Int,
+    maxVisibleExpanded: Int = 4
+) -> CGFloat {
+    guard bubbleCount > 0 else { return 0 }
+
     let cardHeight = bubbleCardHeight(textSize: textSize, maxLines: maxLines)
     let cardStep = cardHeight + 10
-    return CGFloat(maxVisibleExpanded) * cardStep + 72
+    let verticalPadding: CGFloat = 40
+    let expanded = isExpanded && showAllSessions && bubbleCount > 1
+
+    if expanded {
+        let visibleCount = min(bubbleCount, maxVisibleExpanded)
+        let hasHiddenPill = bubbleCount > maxVisibleExpanded
+        let contentHeight = hasHiddenPill
+            ? CGFloat(visibleCount) * cardStep + 32
+            : CGFloat(visibleCount) * cardStep - 4
+        return contentHeight + verticalPadding
+    }
+
+    let collapsedRise: CGFloat
+    if !showAllSessions || bubbleCount == 1 {
+        collapsedRise = 7
+    } else if bubbleCount == 2 {
+        collapsedRise = 17
+    } else {
+        collapsedRise = 26
+    }
+    return cardHeight + collapsedRise + verticalPadding
 }
 
 private final class BubblePanelModel: ObservableObject {
@@ -429,7 +458,14 @@ private struct PetdexBubbleDeckView: View {
     }
 
     private var deckHeight: CGFloat {
-        bubblePanelHeight(textSize: model.textSize, maxLines: model.maxLines, maxVisibleExpanded: maxVisibleExpanded)
+        bubblePanelHeight(
+            bubbleCount: model.bubbles.count,
+            showAllSessions: model.showAllSessions,
+            isExpanded: model.isExpanded,
+            textSize: model.textSize,
+            maxLines: model.maxLines,
+            maxVisibleExpanded: maxVisibleExpanded
+        )
     }
 
     private var visibleBubbles: [ActiveBubble] {
@@ -528,11 +564,12 @@ final class PetdexBubblePanel: NSPanel {
     private var resizeObserver: NSObjectProtocol?
     private var moveObserver: NSObjectProtocol?
     private var collapseWorkItem: DispatchWorkItem?
+    private var shrinkWorkItem: DispatchWorkItem?
     private var bubblesEnabled = true
     var onSelectBubble: ((ActiveBubble) -> Void)?
     var onDismiss: ((ActiveBubble) -> Void)?
 
-    private let panelSize = NSSize(width: 312, height: 376)
+    private let panelWidth: CGFloat = 312
 
     init() {
         super.init(
@@ -591,16 +628,21 @@ final class PetdexBubblePanel: NSPanel {
         bubbles: [ActiveBubble],
         showAllSessions: Bool,
         enabled: Bool,
+        interactive: Bool = true,
         anchorVisible: Bool,
         textSize: Double = 12.2,
         maxLines: Int = 2,
         theme: BubbleTheme = .light
     ) {
         bubblesEnabled = enabled
+        ignoresMouseEvents = !interactive
+        acceptsMouseMovedEvents = interactive
 
         guard enabled, anchorVisible, !bubbles.isEmpty else {
             collapseWorkItem?.cancel()
             collapseWorkItem = nil
+            shrinkWorkItem?.cancel()
+            shrinkWorkItem = nil
             model.bubbles = []
             model.isExpanded = false
             if let anchorWindow {
@@ -630,23 +672,52 @@ final class PetdexBubblePanel: NSPanel {
         if model.bubbleTheme != theme {
             model.bubbleTheme = theme
         }
-        if bubbles.count <= 1 && model.isExpanded {
+        if (!interactive || bubbles.count <= 1) && model.isExpanded {
+            collapseWorkItem?.cancel()
+            collapseWorkItem = nil
             model.isExpanded = false
         }
 
-        let targetSize = NSSize(
-            width: panelSize.width,
-            height: bubblePanelHeight(textSize: clampedTextSize, maxLines: clampedMaxLines)
-        )
-        if frame.size != targetSize {
-            setContentSize(targetSize)
-        }
-        reposition()
+        syncPanelSize(deferShrink: false)
         if let anchorWindow, parent !== anchorWindow {
             anchorWindow.addChildWindow(self, ordered: .above)
         }
         if !isVisible {
             orderFrontRegardless()
+        }
+    }
+
+    private func targetPanelSize() -> NSSize {
+        NSSize(
+            width: panelWidth,
+            height: max(
+                1,
+                bubblePanelHeight(
+                    bubbleCount: model.bubbles.count,
+                    showAllSessions: model.showAllSessions,
+                    isExpanded: model.isExpanded,
+                    textSize: model.textSize,
+                    maxLines: model.maxLines
+                )
+            )
+        )
+    }
+
+    private func syncPanelSize(deferShrink: Bool) {
+        let targetSize = targetPanelSize()
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
+
+        if targetSize.height < frame.height, deferShrink {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.model.bubbles.isEmpty else { return }
+                let latestSize = self.targetPanelSize()
+                self.reposition(targetSize: latestSize)
+            }
+            shrinkWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: item)
+        } else {
+            reposition(targetSize: targetSize)
         }
     }
 
@@ -675,13 +746,14 @@ final class PetdexBubblePanel: NSPanel {
         collapseWorkItem?.cancel()
         collapseWorkItem = nil
 
-        guard model.bubbles.count > 1, model.showAllSessions else { return }
+        guard !ignoresMouseEvents, model.bubbles.count > 1, model.showAllSessions else { return }
 
         if hovering {
             if !model.isExpanded {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.74)) {
                     model.isExpanded = true
                 }
+                syncPanelSize(deferShrink: false)
             }
         } else if model.isExpanded {
             let item = DispatchWorkItem { [weak self] in
@@ -689,19 +761,20 @@ final class PetdexBubblePanel: NSPanel {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
                     self.model.isExpanded = false
                 }
+                self.syncPanelSize(deferShrink: true)
             }
             collapseWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: item)
         }
     }
 
-    func reposition() {
+    func reposition(targetSize: NSSize? = nil) {
         guard let anchorWindow, !model.bubbles.isEmpty, bubblesEnabled, anchorWindow.isVisible else {
             return
         }
 
         let petFrame = anchorWindow.frame
-        let bubbleSize = frame.size
+        let bubbleSize = targetSize ?? frame.size
         var originX = round(petFrame.midX - bubbleSize.width * 0.5)
         let headOverlap = min(10.0, max(6.0, round(petFrame.height * 0.04)))
         var originY = round(petFrame.maxY - headOverlap)
@@ -712,9 +785,9 @@ final class PetdexBubblePanel: NSPanel {
             originY = min(originY, screenFrame.maxY - visibleCardHeight - 4.0)
         }
 
-        let nextOrigin = NSPoint(x: originX, y: originY)
-        if frame.origin != nextOrigin {
-            setFrameOrigin(nextOrigin)
+        let nextFrame = NSRect(origin: NSPoint(x: originX, y: originY), size: bubbleSize)
+        if frame != nextFrame {
+            setFrame(nextFrame, display: true)
         }
 
         let bubbleCenterX = originX + bubbleSize.width * 0.5
@@ -729,6 +802,8 @@ final class PetdexBubblePanel: NSPanel {
     private func detachAnchorObservers() {
         collapseWorkItem?.cancel()
         collapseWorkItem = nil
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
         if let resizeObserver {
             NotificationCenter.default.removeObserver(resizeObserver)
             self.resizeObserver = nil
